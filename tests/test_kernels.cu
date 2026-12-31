@@ -15843,6 +15843,15 @@ int main(int argc, char** argv) {
             int d71d = launch_test_wave2_mxfp8_bn16_ring_bench(stream);
             check_pass("71D: MXFP8 N=3072 BN=16 vs BN=32 ring DRAM benchmark", d71d == 0, d71d, "errs");
         }
+        {
+            std::printf("\n[Suite 72] Wave 4+5: AF_GDP_WY3(H=24), AF_SMQA_V3/SEG, DSA_KHOIST(H=4), WideVec4(D=3072), PCA_XGRP16\n");
+            int d72b = launch_test_wave5_af_smqa_prefill(stream);
+            check_pass("72B: AF_SMQA_V3 + AF_SMQA_SEG (NH=16, TOPK=2048) parity (0 bit_diffs)", d72b == 0, d72b, "bit_diffs");
+            int d72c = launch_test_wave5_dsa_khoist_h4(stream);
+            check_pass("72C: AF_DSA_KHOIST + LDSM (H=4, N_TILES=4) topk parity", d72c == 0, d72c, "diffs");
+            int d72e = launch_test_wave4_pca_xgrp16(stream);
+            check_pass("72E: PCA-256 xgroup B_d=11,16 single-pass parity (0 bit_diffs)", d72e == 0, d72e, "bit_diffs");
+        }
     }
 
     cublasLtDestroy(lt);

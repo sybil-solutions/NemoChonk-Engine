@@ -1512,11 +1512,11 @@ __global__ void pca_fused_shortlist_r256_xgroup_kernel_cutlass(
     constexpr int MERGE_N = 8 * TOP_PER_TILE;
     constexpr int MERGE_PER_LANE = MERGE_N / 32;
 
-    int grp  = blockIdx.x; // 0 or 1
+    int grp  = blockIdx.x; // 0..gridDim.x-1 (up to 4 groups for B_d=16!)
     int tile = blockIdx.y; // 0..num_tiles-1
     if (tile >= num_tiles) return;
     int b0 = grp * B_D0;
-    int bc = (grp == 0) ? B_D0 : B_D1;
+    int bc = (grp + 1 < gridDim.x) ? B_D0 : B_D1;
 
     int tid  = threadIdx.x;
     int warp = tid >> 5;
@@ -3155,19 +3155,23 @@ void launch_pca_draft_batched(
     const int eff_K = num_tiles * top_per_tile;
     const int swz_mode = get_pca_swz_xgrp();
 
-    // Round 4 Astra #3: For B_d=5..8 on rank-256, project both groups first and launch ONE
-    // cross-group grid=(2, num_tiles) shortlist kernel so both groups hit L2 on each 260 KiB tile!
-    if (swz_mode == 1 && pca.rank == 256 && B_d >= 5 && B_d <= 8) {
+    // Wave 4 Win 4A: Generalized cross-group shortlist for B_d=5..16 (1 single pass over 66.5 MiB U_r_fp8!)
+    if (swz_mode == 1 && pca.rank == 256 && B_d >= 5 && B_d <= 16) {
         int proj_grid = (pca.rank + 3) / 4;
-        const int bc1 = B_d - 4;
-        pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(
-            h_batch, pca.V_r, d_pca_h_proj, pca.rank, pca.dim);
-        if (bc1 == 1)      pca_project_h_batched_kernel_cutlass<1><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
-        else if (bc1 == 2) pca_project_h_batched_kernel_cutlass<2><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
-        else if (bc1 == 3) pca_project_h_batched_kernel_cutlass<3><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
-        else               pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(h_batch + 4ULL * pca.dim, pca.V_r, d_pca_h_proj + 4ULL * pca.rank, pca.rank, pca.dim);
+        const int n_grp = (B_d + 3) / 4;
+        const int bc1 = B_d - (n_grp - 1) * 4;
+        for (int g = 0; g < n_grp; ++g) {
+            const int b0 = g * 4;
+            const int bc = (g + 1 < n_grp) ? 4 : bc1;
+            const __nv_bfloat16* hp = h_batch + static_cast<size_t>(b0) * pca.dim;
+            float* dp = d_pca_h_proj + static_cast<size_t>(b0) * pca.rank;
+            if (bc == 1)      pca_project_h_batched_kernel_cutlass<1><<<proj_grid, 128, 0, stream>>>(hp, pca.V_r, dp, pca.rank, pca.dim);
+            else if (bc == 2) pca_project_h_batched_kernel_cutlass<2><<<proj_grid, 128, 0, stream>>>(hp, pca.V_r, dp, pca.rank, pca.dim);
+            else if (bc == 3) pca_project_h_batched_kernel_cutlass<3><<<proj_grid, 128, 0, stream>>>(hp, pca.V_r, dp, pca.rank, pca.dim);
+            else              pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(hp, pca.V_r, dp, pca.rank, pca.dim);
+        }
 
-        dim3 xg(2, num_tiles);
+        dim3 xg(n_grp, num_tiles);
         if (top_per_tile == 16) {
             if (bc1 == 1)      pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 1, 16, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
             else if (bc1 == 2) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 2, 16, true><<<xg, 256, 0, stream>>>(d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, num_tiles, pca.strided_tiles);
@@ -4783,6 +4787,77 @@ int launch_test_r4_pca_swz_xgrp_parity(cudaStream_t stream) {
         }
     }
     cudaFree(dhp); cudaFree(dus); cudaFree(du); cudaFree(dref); cudaFree(dgot);
+    return diffs;
+}
+
+
+int launch_test_wave4_pca_xgrp16(cudaStream_t stream) {
+    constexpr int V = 262144, R = 256, TILES = V / 1024, TOP = 8, K = TILES * TOP;
+    int diffs = 0;
+    uint32_t rng = 0x72E00005u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.002f; };
+
+    std::vector<float> hp(16 * R), hsc(V);
+    std::vector<uint8_t> hu(size_t(V) * R);
+    for (auto& x : hp)  x = rf();
+    for (auto& x : hsc) x = 0.01f + std::fabs(rf());
+    for (auto& b : hu)  b = static_cast<uint8_t>(0x28 + (nx() % 32u));
+
+    float *dp, *dsc; uint8_t* du; int32_t *di0, *di1;
+    NC_CUDA_CHECK(cudaMalloc(&dp, hp.size() * 4));   NC_CUDA_CHECK(cudaMemcpy(dp, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dsc, hsc.size() * 4)); NC_CUDA_CHECK(cudaMemcpy(dsc, hsc.data(), hsc.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&du, hu.size()));       NC_CUDA_CHECK(cudaMemcpy(du, hu.data(), hu.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&di0, size_t(16) * K * 4));
+    NC_CUDA_CHECK(cudaMalloc(&di1, size_t(16) * K * 4));
+
+    for (int B_d : {11, 16}) {
+        int n_grp = (B_d + 3) / 4;
+        int bc1 = B_d - (n_grp - 1) * 4;
+        // Reference: serial 4-lane passes
+        for (int b0 = 0; b0 < B_d; b0 += 4) {
+            int bc = std::min(4, B_d - b0);
+            if (bc == 3) pca_fused_shortlist_r256_kernel_cutlass<3, TOP, true><<<TILES, 256, 0, stream>>>(dp + b0 * R, du, dsc, di0 + size_t(b0) * K, TILES, false);
+            else         pca_fused_shortlist_r256_kernel_cutlass<4, TOP, true><<<TILES, 256, 0, stream>>>(dp + b0 * R, du, dsc, di0 + size_t(b0) * K, TILES, false);
+        }
+        // New: 1-pass xgroup
+        if (bc1 == 3) pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 3, TOP, true><<<dim3(n_grp, TILES), 256, 0, stream>>>(dp, du, dsc, di1, TILES, false);
+        else          pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 4, TOP, true><<<dim3(n_grp, TILES), 256, 0, stream>>>(dp, du, dsc, di1, TILES, false);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<int32_t> h0(size_t(B_d) * K), h1(size_t(B_d) * K);
+        NC_CUDA_CHECK(cudaMemcpy(h0.data(), di0, h0.size() * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(h1.data(), di1, h1.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h0.size(); ++i) if (h0[i] != h1[i]) ++diffs;
+    }
+
+    // Benchmark B_d=16: 4 serial passes vs 1-pass xgroup(4, TILES)
+    cudaEvent_t e0, e1;
+    NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
+    auto run_old = [&]() {
+        for (int b0 = 0; b0 < 16; b0 += 4)
+            pca_fused_shortlist_r256_kernel_cutlass<4, TOP, true><<<TILES, 256, 0, stream>>>(dp + b0 * R, du, dsc, di0 + size_t(b0) * K, TILES, false);
+    };
+    auto run_new = [&]() {
+        pca_fused_shortlist_r256_xgroup_kernel_cutlass<4, 4, TOP, true><<<dim3(4, TILES), 256, 0, stream>>>(dp, du, dsc, di1, TILES, false);
+    };
+    run_old();
+    NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int it = 0; it < 6; ++it) run_old();
+    NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+    NC_CUDA_CHECK(cudaEventSynchronize(e1));
+    float ms0 = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms0, e0, e1));
+
+    run_new();
+    NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int it = 0; it < 6; ++it) run_new();
+    NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+    NC_CUDA_CHECK(cudaEventSynchronize(e1));
+    float ms1 = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms1, e0, e1));
+    std::printf("    [72E PCA xgroup B_d=16 (67MB U_r)] serial4=%.3f ms | xgrp4=%.3f ms (%.2fx, %+.3f ms/draft)\n",
+                ms0 / 6.0f, ms1 / 6.0f, ms0 / std::max(ms1, 1e-4f), (ms1 - ms0) / 6.0f);
+
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dp); cudaFree(dsc); cudaFree(du); cudaFree(di0); cudaFree(di1);
     return diffs;
 }
 

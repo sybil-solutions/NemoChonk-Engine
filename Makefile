@@ -51,7 +51,8 @@ KERNEL_SRCS := \
 	src/kernels/moe_kernels.cu \
 	src/kernels/lm_head_mtp.cu \
 	src/kernels/vision_kernels.cu \
-	src/kernels/rdma_collectives.cu
+	src/kernels/rdma_collectives.cu \
+	src/kernels/af_smqa_prefill.cu
 
 KERNEL_OBJS := $(patsubst src/kernels/%.cu,$(BUILD_DIR)/k_%.o,$(KERNEL_SRCS))
 LOADER_OBJ  := $(BUILD_DIR)/weight_loader.o

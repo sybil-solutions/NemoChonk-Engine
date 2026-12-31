@@ -1,4 +1,6 @@
 #include "nc_kernels.cuh"
+#include "af_knobs.h"
+#include "af_smqa_prefill.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +31,16 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ldmatrix_m8n8_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+    uint32_t smem_addr)
+{
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr));
 }
 
 __device__ __forceinline__ void mma_m16n8k32_e4m3(
@@ -2392,6 +2404,7 @@ struct DsaPrefillArena {
 };
 
 static DsaPrefillArena g_dsa_pf;
+static int g_dsa_khoist_ovr = -1;
 
 __device__ __forceinline__ int dsa_pilot_key(int si, int t_base, int n_common) {
     uint64_t h = (static_cast<uint64_t>(si) + 1ULL) * 0x9E3779B97F4A7C15ULL;
@@ -2418,7 +2431,7 @@ __device__ __forceinline__ void hist_add_warp_agg(uint32_t* s_hist, uint32_t buc
 // Compute 16x(N_TILES*8) dot-products + ReLU + DSA_H-head weighted sum for one warp!
 //   - DSA_H=4: BQ=64, N_TILES=4 (16x32 per warp, 2 warps cover BK=64)
 //   - DSA_H=8: BQ=32, N_TILES=2 (16x16 per warp, 4 warps cover BK=64)
-template <bool USE_NATIVE_FP8, int DSA_H, int N_TILES>
+template <bool USE_NATIVE_FP8, int DSA_H, int N_TILES, bool K_HOIST = false>
 __device__ __forceinline__ void dsa_warp_score_16xN(
     const uint8_t* __restrict__ s_Q_base, // [BQ][DSA_H][128] XOR-swizzled
     const uint8_t* __restrict__ s_K_stage,// [64][128] XOR-swizzled
@@ -2437,6 +2450,66 @@ __device__ __forceinline__ void dsa_warp_score_16xN(
     const int qr1 = q_warp_row0 + g + 8;
     const int sw_q = (g << 4); // (qr0 & 7) == (qr1 & 7) == g!
 
+    if constexpr (K_HOIST && USE_NATIVE_FP8) {
+        // Hoist FP8 K tile via ldmatrix.m8n8.x4 across all DSA_H heads (4x fewer K SMEM loads on Nano H=4!)
+        const int lane_ld = (g << 2) | r;
+        const uint32_t col0_ld = static_cast<uint32_t>((lane_ld & 16) ^ ((lane_ld & 7) << 4));
+        const uint32_t q_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(s_Q_base))
+                                   + static_cast<uint32_t>(((q_warp_row0 + (lane_ld & 15)) * DSA_H) << 7);
+        #pragma unroll
+        for (int np = 0; np < (N_TILES / 2); ++np) {
+            const int nt0 = np * 2;
+            const int nt1 = nt0 + 1;
+            const uint32_t k_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(s_K_stage))
+                                       + static_cast<uint32_t>((k_warp_col0 + nt0 * 8 + (lane_ld & 15)) << 7);
+            uint32_t b0_0[4], b1_0[4], b0_1[4], b1_1[4];
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t k_addr = k_smem_base + (col0_ld ^ static_cast<uint32_t>(ks << 5));
+                ldmatrix_m8n8_x4(b0_0[ks], b0_1[ks], b1_0[ks], b1_1[ks], k_addr);
+            }
+            #pragma unroll 1
+            for (int h = 0; h < DSA_H; ++h) {
+                const uint32_t q_row_addr = q_smem_base + static_cast<uint32_t>(h << 7);
+                float w0, w1;
+                if constexpr (DSA_H == 8) {
+                    w0 = (h < 4)
+                        ? ((h < 2) ? ((h == 0) ? w_reg[0][0] : w_reg[1][0]) : ((h == 2) ? w_reg[2][0] : w_reg[3][0]))
+                        : ((h < 6) ? ((h == 4) ? w_reg[4][0] : w_reg[5][0]) : ((h == 6) ? w_reg[6][0] : w_reg[7][0]));
+                    w1 = (h < 4)
+                        ? ((h < 2) ? ((h == 0) ? w_reg[0][1] : w_reg[1][1]) : ((h == 2) ? w_reg[2][1] : w_reg[3][1]))
+                        : ((h < 6) ? ((h == 4) ? w_reg[4][1] : w_reg[5][1]) : ((h == 6) ? w_reg[6][1] : w_reg[7][1]));
+                } else {
+                    w0 = (h == 0) ? w_reg[0][0] : ((h == 1) ? w_reg[1][0] : ((h == 2) ? w_reg[2][0] : w_reg[3][0]));
+                    w1 = (h == 0) ? w_reg[0][1] : ((h == 1) ? w_reg[1][1] : ((h == 2) ? w_reg[2][1] : w_reg[3][1]));
+                }
+                float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+                float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+                uint32_t a0[2], a1[2], a2[2], a3[2];
+                ldmatrix_m8n8_x4(a0[0], a1[0], a2[0], a3[0], q_row_addr + col0_ld);
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int cur = ks & 1;
+                    if (ks + 1 < 4) {
+                        const int nxt = cur ^ 1;
+                        ldmatrix_m8n8_x4(a0[nxt], a1[nxt], a2[nxt], a3[nxt],
+                                         q_row_addr + (col0_ld ^ static_cast<uint32_t>((ks + 1) << 5)));
+                    }
+                    mma_m16n8k32_e4m3(d0_0, d0_1, d0_2, d0_3, a0[cur], a1[cur], a2[cur], a3[cur], b0_0[ks], b1_0[ks]);
+                    mma_m16n8k32_e4m3(d1_0, d1_1, d1_2, d1_3, a0[cur], a1[cur], a2[cur], a3[cur], b0_1[ks], b1_1[ks]);
+                }
+                tot[nt0][0] = fmaf(w0, fmaxf(0.0f, d0_0), tot[nt0][0]);
+                tot[nt0][1] = fmaf(w0, fmaxf(0.0f, d0_1), tot[nt0][1]);
+                tot[nt0][2] = fmaf(w1, fmaxf(0.0f, d0_2), tot[nt0][2]);
+                tot[nt0][3] = fmaf(w1, fmaxf(0.0f, d0_3), tot[nt0][3]);
+                tot[nt1][0] = fmaf(w0, fmaxf(0.0f, d1_0), tot[nt1][0]);
+                tot[nt1][1] = fmaf(w0, fmaxf(0.0f, d1_1), tot[nt1][1]);
+                tot[nt1][2] = fmaf(w1, fmaxf(0.0f, d1_2), tot[nt1][2]);
+                tot[nt1][3] = fmaf(w1, fmaxf(0.0f, d1_3), tot[nt1][3]);
+            }
+        }
+        return;
+    }
     #pragma unroll 1
     for (int h = 0; h < DSA_H; ++h) {
         const uint8_t* q0_ptr = s_Q_base + ((qr0 * DSA_H + h) << 7);
@@ -2592,7 +2665,7 @@ __device__ __forceinline__ void compact_row_subgroup4(
 }
 
 // Stage A1: Adaptive uniform individual-key pilot scorer (BQ=64 for 4H / BQ=32 for 8H, BK=64, 49,664 B SMEM)
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool K_HOIST = false>
 __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -2692,7 +2765,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel_cutlass
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, K_HOIST>(
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -2803,7 +2876,7 @@ __global__ void dsa_prefill_pilot_thresh_kernel_cutlass(
 }
 
 // Stage B: Persistent-K Native FP8 TC Scorer + 4-Lane Subgroup Compaction (49,664 B SMEM -> 2 CTAs/SM!)
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool K_HOIST = false>
 __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -2921,7 +2994,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel_cut
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, K_HOIST>(
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -3430,7 +3503,7 @@ __global__ void dsa_prefill_certify_reg_512_k(
 //   - Aliases existing 48 MiB g_dsa_pf.cand_buf as float dense_scores[512][stride] (<= 24 MiB, 0 new RAM!)
 //   - Eliminates ALL compaction atomics, eq_keys writes, 4-pass global radix reads, and dummy repair launches!
 // ============================================================================
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool K_HOIST = false>
 __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -3543,7 +3616,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel_cutlass
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, K_HOIST>(
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -6891,6 +6964,12 @@ void ensure_dsa_prefill_arena() {
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<false, 4>));
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 8>));
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<false, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<true, 4, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<true, 4, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 4, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<true, 8, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<true, 8, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 8, true>));
 
     g_dsa_pf.ready = true;
 }
@@ -7033,6 +7112,7 @@ void launch_dsa_indexer_score_topk_prefill(
     ensure_dsa_prefill_arena();
 
     const bool is_8h = (dsa_n_heads == 8);
+    const bool k_hoist = (g_dsa_khoist_ovr >= 0) ? (g_dsa_khoist_ovr != 0) : (af(AF_DSA_KHOIST) != 0);
     const int bq = is_8h ? 32 : 64;
     const int bq_mask = ~(bq - 1);
 
@@ -7077,7 +7157,9 @@ void launch_dsa_indexer_score_topk_prefill(
                 }
             } else {
                 if (use_native_fp8) {
-                    dsa_prefill_dense_score_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    if (k_hoist) dsa_prefill_dense_score_kernel_cutlass<true, 4, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                    else dsa_prefill_dense_score_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 } else {
                     dsa_prefill_dense_score_kernel_cutlass<false, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
@@ -7141,7 +7223,9 @@ void launch_dsa_indexer_score_topk_prefill(
                 }
             } else {
                 if (use_native_fp8) {
-                    dsa_prefill_pilot_score_kernel_cutlass<true, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    if (k_hoist) dsa_prefill_pilot_score_kernel_cutlass<true, 4, true><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                    else dsa_prefill_pilot_score_kernel_cutlass<true, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 } else {
                     dsa_prefill_pilot_score_kernel_cutlass<false, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
@@ -7175,7 +7259,11 @@ void launch_dsa_indexer_score_topk_prefill(
             }
         } else {
             if (use_native_fp8) {
-                dsa_prefill_persist_compact_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                if (k_hoist) dsa_prefill_persist_compact_kernel_cutlass<true, 4, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
+                    g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
+                    tb, sp, topk, k_parts, page_table);
+                else dsa_prefill_persist_compact_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
                     tb, sp, topk, k_parts, page_table);
@@ -7350,6 +7438,21 @@ void launch_sparse_mqa_fp8_attn(
         const int h16_mode = (env_smqa_h16_v2 >= 0) ? env_smqa_h16_v2
                            : ((g_smqa_h16_v2_default >= 0) ? g_smqa_h16_v2_default
                                                            : (g_smqa_fitq2_r13_opt ? 2 : 0));
+        static void* g_af_smqa_scratch = nullptr;
+        static size_t g_af_smqa_scratch_bytes = 0;
+        if (topk == 2048 && T_rem > 0) {
+            if (!g_af_smqa_scratch) {
+                int seg_rows = static_cast<int>(af(AF_SMQA_SEG_ROWS));
+                if (seg_rows <= 0) seg_rows = 384;
+                g_af_smqa_scratch_bytes = af_smqa_seg_bytes(seg_rows);
+                NC_CUDA_CHECK(cudaMalloc(&g_af_smqa_scratch, g_af_smqa_scratch_bytes));
+            }
+            if (launch_af_smqa_prefill(
+                    qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk,
+                    page_table, g_af_smqa_scratch, g_af_smqa_scratch_bytes, stream)) {
+                return;
+            }
+        }
         if (h16_mode == 2) {
             sparse_mqa_fp8_attn_tc_v2_kernel_cutlass<16, true><<<T_rem, 128, 0, stream>>>(
                 qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table);
@@ -7980,6 +8083,152 @@ int launch_test_r9_dsa_radix_parity(cudaStream_t stream) {
     g_dsa_r9_fast_ovr = saved_r9;
     cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtk0); cudaFree(dtk1);
     cudaFree(dpt); cudaFree(dcand); cudaFree(deqk); cudaFree(dgt); cudaFree(deq); cudaFree(drids); cudaFree(drcnt);
+    return diffs;
+}
+
+
+int launch_test_wave5_af_smqa_prefill(cudaStream_t stream) {
+    constexpr int NH = 16, HD = 256, TOPK = 2048, QKV_W = NH * HD + 2 * HD;
+    constexpr int T = 1024, HIST = 65536;
+    int diffs = 0;
+    uint32_t rng = 0x72B00002u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.001f; };
+
+    std::vector<__nv_bfloat16> hqkv(size_t(T) * QKV_W);
+    for (auto& x : hqkv) x = __float2bfloat16(rf());
+    std::vector<int32_t> htk(size_t(T) * TOPK);
+    for (int t = 0; t < T; ++t) {
+        int base = (t * 7) % (HIST - TOPK - 64);
+        for (int k = 0; k < TOPK; ++k) htk[size_t(t) * TOPK + k] = base + k;
+    }
+    // Paged FP8 KV cache (HIST + T rows = 66560 rows -> 260 pages)
+    int n_rows = HIST + T;
+    int n_pages = (n_rows + 255) / 256;
+    std::vector<uint8_t> hkv(size_t(n_pages) * 256 * SPARSE_MQA_FP8_ROW_BYTES, 0x38);
+    // Set valid float scales at bytes [512..527]
+    for (int r = 0; r < n_pages * 256; ++r) {
+        float* sc = reinterpret_cast<float*>(hkv.data() + size_t(r) * SPARSE_MQA_FP8_ROW_BYTES + 512);
+        sc[0] = 0.02f; sc[1] = 0.02f; sc[2] = 0.02f; sc[3] = 0.02f;
+    }
+    std::vector<uint32_t> hpt(n_pages);
+    for (int p = 0; p < n_pages; ++p) hpt[p] = static_cast<uint32_t>(n_pages - 1 - p);
+
+    __nv_bfloat16 *dqkv, *do0, *do1;
+    uint8_t* dkv;
+    int32_t* dtk;
+    uint32_t* dpt;
+    NC_CUDA_CHECK(cudaMalloc(&dqkv, hqkv.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(dqkv, hqkv.data(), hqkv.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dkv, hkv.size()));       NC_CUDA_CHECK(cudaMemcpy(dkv, hkv.data(), hkv.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dtk, htk.size() * 4));   NC_CUDA_CHECK(cudaMemcpy(dtk, htk.data(), htk.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dpt, hpt.size() * 4));   NC_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), hpt.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&do0, size_t(T) * NH * HD * 2));
+    NC_CUDA_CHECK(cudaMalloc(&do1, size_t(T) * NH * HD * 2));
+
+    // Reference: parent sparse_mqa_fp8_attn_tc_v2_kernel_cutlass<16, true>
+    set_af_smqa_override(0, 0);
+    launch_sparse_mqa_fp8_attn(dqkv, dkv, dtk, do0, T, HIST, TOPK, stream, dpt, NH);
+
+    // Test AF_SMQA_V3 unsegmented (seg=0) AND segmented (seg=16) for exact 0 bit_diffs!
+    for (int seg : {0, 16}) {
+        set_af_smqa_override(2, seg);
+        launch_sparse_mqa_fp8_attn(dqkv, dkv, dtk, do1, T, HIST, TOPK, stream, dpt, NH);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<uint16_t> ho0(size_t(T) * NH * HD), ho1(size_t(T) * NH * HD);
+        NC_CUDA_CHECK(cudaMemcpy(ho0.data(), do0, ho0.size() * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(ho1.data(), do1, ho1.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ho0.size(); ++i) if (ho0[i] != ho1[i]) ++diffs;
+    }
+
+    // 8L x T=1024 @ 64K history benchmark
+    cudaEvent_t e0, e1;
+    NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
+    auto bench_mode = [&](int mode, int seg) {
+        set_af_smqa_override(mode, seg);
+        launch_sparse_mqa_fp8_attn(dqkv, dkv, dtk, do1, T, HIST, TOPK, stream, dpt, NH);
+        NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+        for (int it = 0; it < 8; ++it)
+            launch_sparse_mqa_fp8_attn(dqkv, dkv, dtk, do1, T, HIST, TOPK, stream, dpt, NH);
+        NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+        NC_CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        return ms;
+    };
+    float ms_ref = bench_mode(0, 0);
+    float ms_v3  = bench_mode(2, 0);
+    float ms_seg = bench_mode(2, 16);
+    set_af_smqa_override(-1, -2);
+    std::printf("    [72B AF_SMQA 8Lx1024 @64K] parent=%.2f ms | v3=%.2f ms (%.2fx) | v3+seg16=%.2f ms (%.2fx)\n",
+                ms_ref, ms_v3, ms_ref / std::max(ms_v3, 0.01f), ms_seg, ms_ref / std::max(ms_seg, 0.01f));
+
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dqkv); cudaFree(dkv); cudaFree(dtk); cudaFree(dpt); cudaFree(do0); cudaFree(do1);
+    return diffs;
+}
+
+int launch_test_wave5_dsa_khoist_h4(cudaStream_t stream) {
+    constexpr int H = 4, T = 512, START = 8192, TOPK = 2048;
+    int diffs = 0;
+    uint32_t rng = 0x72C00003u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.002f; };
+
+    std::vector<uint8_t> hq(size_t(T) * H * 128);
+    std::vector<float> hw(size_t(T) * H);
+    int n_pages = (START + T + 255) / 256;
+    std::vector<uint8_t> hk(size_t(n_pages) * INDEXER_PAGE_BYTES, 0x38);
+    for (auto& b : hq) b = static_cast<uint8_t>(0x30 + (nx() % 16u));
+    for (auto& w : hw) w = 0.25f + std::fabs(rf());
+    for (int p = 0; p < n_pages; ++p) {
+        uint8_t* pg = hk.data() + size_t(p) * INDEXER_PAGE_BYTES;
+        for (int i = 0; i < 256 * 128; ++i) pg[i] = static_cast<uint8_t>(0x30 + (nx() % 16u));
+        float* sc = reinterpret_cast<float*>(pg + 256 * 128);
+        for (int i = 0; i < 256; ++i) sc[i] = 0.02f;
+    }
+
+    int64_t sc_cap = int64_t(16) << 20;
+    uint8_t *dq, *dk; float *dw, *dsc; int32_t *dt0, *dt1;
+    NC_CUDA_CHECK(cudaMalloc(&dq, hq.size())); NC_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dw, hw.size() * 4)); NC_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dk, hk.size())); NC_CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dsc, size_t(sc_cap) * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dt0, size_t(T) * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dt1, size_t(T) * TOPK * 4));
+
+    g_dsa_khoist_ovr = 0;
+    launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, sc_cap, dt0, T, START, TOPK, stream, true, 0, nullptr, H);
+    g_dsa_khoist_ovr = 1;
+    launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, sc_cap, dt1, T, START, TOPK, stream, true, 0, nullptr, H);
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<int32_t> h0(size_t(T) * TOPK), h1(size_t(T) * TOPK);
+    NC_CUDA_CHECK(cudaMemcpy(h0.data(), dt0, h0.size() * 4, cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemcpy(h1.data(), dt1, h1.size() * 4, cudaMemcpyDeviceToHost));
+    for (int t = 0; t < T; ++t) {
+        std::sort(h0.begin() + size_t(t) * TOPK, h0.begin() + size_t(t + 1) * TOPK);
+        std::sort(h1.begin() + size_t(t) * TOPK, h1.begin() + size_t(t + 1) * TOPK);
+    }
+    for (size_t i = 0; i < h0.size(); ++i) if (h0[i] != h1[i]) ++diffs;
+
+    cudaEvent_t e0, e1;
+    NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
+    auto bench_h4 = [&](int kh) {
+        g_dsa_khoist_ovr = kh;
+        launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, sc_cap, dt1, T, START, TOPK, stream, true, 0, nullptr, H);
+        NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+        for (int it = 0; it < 8; ++it)
+            launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, sc_cap, dt1, T, START, TOPK, stream, true, 0, nullptr, H);
+        NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+        NC_CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        return ms;
+    };
+    float ms0 = bench_h4(0), ms1 = bench_h4(1);
+    g_dsa_khoist_ovr = -1;
+    std::printf("    [72C DSA K_HOIST+LDSM H=4 8Lx512 @8K] old=%.2f ms | khoist+ldsm=%.2f ms (%.2fx)\n",
+                ms0, ms1, ms0 / std::max(ms1, 0.01f));
+
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dt0); cudaFree(dt1);
     return diffs;
 }
 
