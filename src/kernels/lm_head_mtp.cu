@@ -1814,6 +1814,159 @@ __global__ void pca_fused_shortlist_r256_tile512_kernel_cutlass(
 }
 
 // ----------------------------------------------------------------------------
+// 1-pass FP16 Tensor Core PCA-256 shortlist for B_d in [9..16] (tile_rows == 512):
+// Reads U_r_fp8 ONCE instead of twice (-50% DRAM) and uses mma.m16n8k16.f32.f16 for [16,256]@[512,256]^T!
+template <int TOP_PER_TILE>
+__global__ void __launch_bounds__(256) pca_fused_shortlist_r256_tile512_tc16_k(
+    const float* __restrict__ h_proj,       // [B_d, 256]
+    const uint8_t* __restrict__ U_r_fp8,    // [num_tiles * 512, 256]
+    const float* __restrict__ U_r_scale,    // [num_tiles * 512]
+    int32_t* __restrict__ shortlist_ids,    // [B_d, num_tiles * TOP_PER_TILE]
+    int B_d,
+    int num_tiles,
+    bool strided_tiles)
+{
+    constexpr int TILE_ROWS = 512;
+    constexpr int RANK      = 256;
+    constexpr int MERGE_N   = 8 * TOP_PER_TILE; // 32 or 64
+    constexpr int MERGE_PER_LANE = MERGE_N / 32;
+
+    int tile = blockIdx.x;
+    if (tile >= num_tiles) return;
+
+    int tid  = threadIdx.x; // 0..255
+    int warp = tid >> 5;    // 0..7
+    int lane = tid & 31;    // 0..31
+    int g    = lane >> 2;   // 0..7
+    int t    = lane & 3;    // 0..3
+
+    __align__(16) __shared__ __half  s_x[16][RANK + 8];       // 8,448 B
+    __align__(16) __shared__ uint8_t s_u[8][8][64];           // 4,096 B
+    __shared__ float                 s_scores[16][TILE_ROWS]; // 32,768 B
+    __shared__ float                 s_cval[16][MERGE_N];     // 2,048..4,096 B
+    __shared__ int32_t               s_cid[16][MERGE_N];      // 2,048..4,096 B
+
+    for (int idx = tid; idx < 16 * RANK; idx += 256) {
+        int b = idx >> 8;
+        int r = idx & 255;
+        s_x[b][r] = (b < B_d) ? __float2half(h_proj[b * RANK + r]) : __float2half(0.0f);
+    }
+    __syncthreads();
+
+    const int w_row0 = warp * 64;
+    #pragma unroll 1
+    for (int nb = 0; nb < 8; ++nb) {
+        const int r0 = w_row0 + nb * 8;
+        const int64_t g_row_g = static_cast<int64_t>(tile) * TILE_ROWS + r0 + g;
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        #pragma unroll
+        for (int ko = 0; ko < RANK; ko += 64) {
+            const uint4* up = reinterpret_cast<const uint4*>(U_r_fp8 + g_row_g * RANK + ko + t * 16);
+            *reinterpret_cast<uint4*>(&s_u[warp][g][t * 16]) = ld_cs_u4_lm(up);
+            __syncwarp();
+
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                int k_in = s * 16;
+                int k_s  = ko + k_in;
+                uint16_t p0 = *reinterpret_cast<const uint16_t*>(&s_u[warp][g][k_in + 2 * t]);
+                uint16_t p1 = *reinterpret_cast<const uint16_t*>(&s_u[warp][g][k_in + 2 * t + 8]);
+                __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(p0, __NV_E4M3);
+                __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(p1, __NV_E4M3);
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&h0);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&h1);
+
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_x[g    ][k_s + 2 * t]);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_x[g + 8][k_s + 2 * t]);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_x[g    ][k_s + 2 * t + 8]);
+                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_x[g + 8][k_s + 2 * t + 8]);
+
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+            __syncwarp();
+        }
+        int col0 = r0 + 2 * t;
+        int col1 = col0 + 1;
+        float sc0 = U_r_scale[static_cast<int64_t>(tile) * TILE_ROWS + col0];
+        float sc1 = U_r_scale[static_cast<int64_t>(tile) * TILE_ROWS + col1];
+        if (g < B_d) {
+            s_scores[g][col0] = d0 * sc0;
+            s_scores[g][col1] = d1 * sc1;
+        }
+        if (g + 8 < B_d) {
+            s_scores[g + 8][col0] = d2 * sc0;
+            s_scores[g + 8][col1] = d3 * sc1;
+        }
+    }
+    __syncthreads();
+
+    int w_row_base = warp * 64 + lane;
+    for (int b = 0; b < B_d; ++b) {
+        float sv[2];
+        sv[0] = s_scores[b][w_row_base];
+        sv[1] = s_scores[b][w_row_base + 32];
+        for (int k = 0; k < TOP_PER_TILE; ++k) {
+            int bj = (sv[1] > sv[0]) ? 1 : 0;
+            float bv = sv[bj];
+            int32_t bid = w_row_base + bj * 32;
+            float wv = bv;
+            int32_t wid = bid;
+            warp_reduce_max_f32(wv, wid);
+            if (lane == 0) {
+                s_cval[b][warp * TOP_PER_TILE + k] = wv;
+                s_cid[b][warp * TOP_PER_TILE + k]  = wid;
+            }
+            if (bid == wid) {
+                if (bj == 0) sv[0] = -FLT_MAX;
+                else         sv[1] = -FLT_MAX;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int b = warp; b < B_d; b += 8) {
+        float mv[MERGE_PER_LANE];
+        int32_t mid[MERGE_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < MERGE_PER_LANE; ++j) {
+            int idx = lane + j * 32;
+            mv[j]  = s_cval[b][idx];
+            mid[j] = s_cid[b][idx];
+        }
+        int K_short = num_tiles * TOP_PER_TILE;
+        int32_t* dst = shortlist_ids + static_cast<int64_t>(b) * K_short + tile * TOP_PER_TILE;
+        for (int k = 0; k < TOP_PER_TILE; ++k) {
+            float bv = mv[0];
+            int32_t bid = mid[0];
+            int bj = 0;
+            #pragma unroll
+            for (int j = 1; j < MERGE_PER_LANE; ++j) {
+                if (mv[j] > bv || (mv[j] == bv && mid[j] < bid)) {
+                    bv = mv[j]; bid = mid[j]; bj = j;
+                }
+            }
+            float wv = bv;
+            int32_t wid = bid;
+            warp_reduce_max_f32(wv, wid);
+            if (lane == 0) {
+                int32_t orig_local = strided_tiles ? (wid * num_tiles + tile) : (tile * TILE_ROWS + wid);
+                dst[k] = orig_local;
+            }
+            if (bid == wid) {
+                #pragma unroll
+                for (int j = 0; j < MERGE_PER_LANE; ++j) {
+                    if (j == bj) mv[j] = -FLT_MAX;
+                }
+            }
+        }
+    }
+}
+
 // P0.2 Stage 3: Coalesced Exact Target MXFP8 / BF16 / Row-Major INT4-g32/g16 Gathered Rerank!
 //   MODE: 0 = BF16, 1 = MXFP8, 2 = INT4_G32, 3 = INT4_G16
 //   grid((K_short + 7) / 8, B_d), block(256) (8 warps, 1 warp/candidate)
@@ -4578,9 +4731,54 @@ void launch_pca_draft_dist_local(
         : ((K_local >= num_tiles * 16) ? 16 : 8);
     const int eff_K = num_tiles * top_per_tile;
 
+    static const bool env_pca_tc16 = []() {
+        const char* e = std::getenv("NC_PCA_TC16");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    static bool tc16_carve_done = false;
+    if (!tc16_carve_done) {
+        cudaFuncSetAttribute(pca_fused_shortlist_r256_tile512_tc16_k<4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(pca_fused_shortlist_r256_tile512_tc16_k<8>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        tc16_carve_done = true;
+    }
     const char* env_pca_batch8_str = std::getenv("NC_PCA_BATCH8");
     const bool env_pca_batch8 = (env_pca_batch8_str == nullptr) || (std::atoi(env_pca_batch8_str) != 0);
     const int step_b = (env_pca_batch8 && tile_rows == 512) ? 8 : 4;
+    if (env_pca_tc16 && tile_rows == 512 && B_d > 8 && B_d <= 16) {
+        int proj_grid = (pca.rank + 3) / 4;
+        for (int b0 = 0; b0 < B_d; b0 += 8) {
+            int bc = (B_d - b0 >= 8) ? 8 : (B_d - b0);
+            const __nv_bfloat16* h_sub = h_batch + static_cast<size_t>(b0) * pca.dim;
+            float* proj_sub = d_pca_h_proj + static_cast<size_t>(b0) * pca.rank;
+            if (bc == 1)      pca_project_h_batched_kernel_cutlass<1><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+            else if (bc == 2) pca_project_h_batched_kernel_cutlass<2><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+            else if (bc == 3) pca_project_h_batched_kernel_cutlass<3><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+            else if (bc == 4) pca_project_h_batched_kernel_cutlass<4><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+            else if (bc == 5) pca_project_h_batched_kernel_cutlass<5><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+            else if (bc == 6) pca_project_h_batched_kernel_cutlass<6><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+            else if (bc == 7) pca_project_h_batched_kernel_cutlass<7><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+            else              pca_project_h_batched_kernel_cutlass<8><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        }
+        if (top_per_tile == 8) {
+            pca_fused_shortlist_r256_tile512_tc16_k<8><<<num_tiles, 256, 0, stream>>>(
+                d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, B_d, num_tiles, pca.strided_tiles);
+        } else {
+            pca_fused_shortlist_r256_tile512_tc16_k<4><<<num_tiles, 256, 0, stream>>>(
+                d_pca_h_proj, pca.U_r_fp8, pca.U_r_scale, d_pca_short_ids, B_d, num_tiles, pca.strided_tiles);
+        }
+        if (lm_head_local.mode == WeightQuantMode::FITQ2) {
+            launch_fitq_pca_rerank(h_batch, lm_head_local, d_pca_short_ids, d_pca_short_logits, B_d, eff_K, stream);
+        } else {
+            dim3 rerank_grid((eff_K + 7) / 8, B_d);
+            if (lm_head_local.mode == WeightQuantMode::MXFP8) {
+                pca_rerank_batched_kernel_cutlass<1><<<rerank_grid, 256, 0, stream>>>(
+                    h_batch, lm_head_local.data, lm_head_local.scale, d_pca_short_ids, d_pca_short_logits, eff_K, lm_head_local.K);
+            } else {
+                pca_rerank_batched_kernel_cutlass<0><<<rerank_grid, 256, 0, stream>>>(
+                    h_batch, lm_head_local.data, nullptr, d_pca_short_ids, d_pca_short_logits, eff_K, lm_head_local.K);
+            }
+        }
+    } else
     for (int b0 = 0; b0 < B_d; b0 += step_b) {
         const int bc = (B_d - b0 >= step_b) ? step_b : (B_d - b0);
         const __nv_bfloat16* h_sub = h_batch + static_cast<size_t>(b0) * pca.dim;

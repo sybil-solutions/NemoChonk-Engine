@@ -196,72 +196,123 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
     int t = blockIdx.x;
     if (t >= T) return;
 
-    __shared__ float s_scores[512];
-    __shared__ float s_keys[512];
     __shared__ int32_t s_ids[16];
-    __shared__ float s_wts[16];
-
-    const float* row = logits + static_cast<int64_t>(t) * num_experts;
-    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
-        float lg = row[e];
-        float sc = sigmoidf_fast(lg);
-        s_scores[e] = sc;
-        s_keys[e]   = (bias_in_logit_space ? lg : sc) + router_bias[e];
-    }
-    __syncthreads();
-
-    // 1 block of 128 threads -> iterative max-reduction over 512 experts for top_k=10 (ultra-fast in SMEM!)
-    __shared__ float s_best_val[4];
+    __shared__ float   s_wts[16];
+    __shared__ float   s_best_val[4];
     __shared__ int32_t s_best_idx[4];
 
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* row = logits + static_cast<int64_t>(t) * num_experts;
 
-    for (int k = 0; k < top_k; ++k) {
-        float best_v = -FLT_MAX;
-        int32_t best_i = 0x7FFFFFFF;
-        for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
-            float kv = s_keys[e];
-            if (kv > best_v || (kv == best_v && e < best_i)) {
-                best_v = kv;
-                best_i = e;
-            }
-        }
-        // Warp-level argmax reduction
+    // Fast register-kept path for num_experts <= 512 (blockDim.x == 128 -> 4 experts/thread, 1 sync/k!)
+    if (num_experts <= 512 && blockDim.x == 128) {
+        float sc[4], kv[4];
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
-            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
-                best_v = ov;
-                best_i = oi;
+        for (int j = 0; j < 4; ++j) {
+            int e = tid + j * 128;
+            if (e < num_experts) {
+                float lg = row[e];
+                float s0 = sigmoidf_fast(lg);
+                sc[j] = s0;
+                kv[j] = (bias_in_logit_space ? lg : s0) + router_bias[e];
+            } else {
+                sc[j] = 0.0f;
+                kv[j] = -FLT_MAX;
             }
         }
-        if (lane == 0) {
-            s_best_val[warp] = best_v;
-            s_best_idx[warp] = best_i;
-        }
-        __syncthreads();
+        for (int k = 0; k < top_k; ++k) {
+            float best_v = kv[0];
+            int32_t best_i = tid;
+            #pragma unroll
+            for (int j = 1; j < 4; ++j) {
+                int e = tid + j * 128;
+                if (kv[j] > best_v || (kv[j] == best_v && e < best_i)) {
+                    best_v = kv[j];
+                    best_i = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0) {
+                s_best_val[warp] = best_v;
+                s_best_idx[warp] = best_i;
+            }
+            __syncthreads();
 
-        if (threadIdx.x == 0) {
             float bv = s_best_val[0];
             int32_t bi = s_best_idx[0];
+            #pragma unroll
             for (int w = 1; w < 4; ++w) {
-                if (s_best_val[w] > bv || (s_best_val[w] == bv && s_best_idx[w] < bi)) {
-                    bv = s_best_val[w];
-                    bi = s_best_idx[w];
+                float wv = s_best_val[w];
+                int32_t wi = s_best_idx[w];
+                if (wv > bv || (wv == bv && wi < bi)) {
+                    bv = wv;
+                    bi = wi;
                 }
             }
             if (bi < 0 || bi >= num_experts) {
-                s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
-                s_wts[k] = 0.0f;
-            } else {
+                if (tid == 0) {
+                    s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
+                    s_wts[k] = 0.0f;
+                }
+            } else if ((bi & 127) == tid) {
+                int j = bi >> 7;
                 s_ids[k] = bi;
-                s_wts[k] = isfinite(s_scores[bi]) ? s_scores[bi] : 0.0f;
-                s_keys[bi] = -FLT_MAX; // Mask out for next iteration
+                s_wts[k] = isfinite(sc[j]) ? sc[j] : 0.0f;
+                kv[j] = -FLT_MAX;
             }
+            if (k + 1 < top_k) __syncthreads();
         }
         __syncthreads();
+    } else {
+        __shared__ float s_scores[512];
+        __shared__ float s_keys[512];
+        for (int e = tid; e < num_experts; e += blockDim.x) {
+            float lg = row[e];
+            float s0 = sigmoidf_fast(lg);
+            s_scores[e] = s0;
+            s_keys[e]   = (bias_in_logit_space ? lg : s0) + router_bias[e];
+        }
+        __syncthreads();
+        for (int k = 0; k < top_k; ++k) {
+            float best_v = -FLT_MAX;
+            int32_t best_i = 0x7FFFFFFF;
+            for (int e = tid; e < num_experts; e += blockDim.x) {
+                float v = s_keys[e];
+                if (v > best_v || (v == best_v && e < best_i)) { best_v = v; best_i = e; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+            }
+            if (lane == 0) { s_best_val[warp] = best_v; s_best_idx[warp] = best_i; }
+            __syncthreads();
+            if (tid == 0) {
+                float bv = s_best_val[0]; int32_t bi = s_best_idx[0];
+                for (int w = 1; w < 4; ++w) {
+                    if (s_best_val[w] > bv || (s_best_val[w] == bv && s_best_idx[w] < bi)) {
+                        bv = s_best_val[w]; bi = s_best_idx[w];
+                    }
+                }
+                if (bi < 0 || bi >= num_experts) {
+                    s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0; s_wts[k] = 0.0f;
+                } else {
+                    s_ids[k] = bi; s_wts[k] = isfinite(s_scores[bi]) ? s_scores[bi] : 0.0f; s_keys[bi] = -FLT_MAX;
+                }
+            }
+            __syncthreads();
+        }
     }
 
     if (threadIdx.x == 0) {
@@ -501,16 +552,28 @@ __global__ void moe_dedup_small_batch_kernel_cutlass(
         acc4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    // 2. Zero expert histogram
-    s_cnt[tid]       = 0;
-    s_cnt[tid + 256] = 0;
+    // 2. Zero expert histogram / token-bitmask (for T <= 32, s_cnt stores 32-bit token presence mask per expert!)
+    const bool use_bitmask = (T <= 32);
+    uint32_t* s_tmask = reinterpret_cast<uint32_t*>(s_cnt);
+    s_tmask[tid]       = 0u;
+    s_tmask[tid + 256] = 0u;
     __syncthreads();
 
-    // 3. Count occurrences of each expert across all T * top_k slots (<= 320 for T <= 32)
-    for (int i = tid; i < total_slots; i += blockDim.x) {
-        int e = topk_ids[i];
-        if (e >= 0 && e < E) {
-            atomicAdd(&s_cnt[e], 1);
+    // 3. Count / mark occurrences of each expert across all T * top_k slots (<= 320 for T <= 32)
+    if (use_bitmask) {
+        for (int i = tid; i < total_slots; i += blockDim.x) {
+            int e = topk_ids[i];
+            if (e >= 0 && e < E) {
+                int tok = (top_k == 10) ? ((i * 205) >> 11) : (i / top_k);
+                atomicOr(&s_tmask[e], 1u << tok);
+            }
+        }
+    } else {
+        for (int i = tid; i < total_slots; i += blockDim.x) {
+            int e = topk_ids[i];
+            if (e >= 0 && e < E) {
+                atomicAdd(&s_cnt[e], 1);
+            }
         }
     }
     __syncthreads();
@@ -518,8 +581,8 @@ __global__ void moe_dedup_small_batch_kernel_cutlass(
     // 4. Fully parallel 256-thread warp-scan compaction (2 experts/thread, ~1 us, ZERO serial tid==0 loop!)
     int e0 = tid << 1;
     int e1 = e0 + 1;
-    int c0 = (e0 < E) ? s_cnt[e0] : 0;
-    int c1 = (e1 < E) ? s_cnt[e1] : 0;
+    int c0 = (e0 < E) ? (use_bitmask ? __popc(s_tmask[e0]) : s_cnt[e0]) : 0;
+    int c1 = (e1 < E) ? (use_bitmask ? __popc(s_tmask[e1]) : s_cnt[e1]) : 0;
     int u0 = (c0 > 0) ? 1 : 0;
     int u1 = (c1 > 0) ? 1 : 0;
     int t4_0 = (c0 + 3) >> 2;
@@ -618,8 +681,22 @@ __global__ void moe_dedup_small_batch_kernel_cutlass(
     emit_exp(e1, c1, off0 + c0, up0 + u0, p4_0 + t4_0, p8_0 + t8_0);
     __syncthreads();
 
-    // 5. Deterministic token-order scatter into expert-grouped positions (total_slots <= 320, <0.5 us)
-    if (tid == 0) {
+    // 5. Deterministic token-order scatter into expert-grouped positions:
+    //    For T <= 32, 256-thread O(1) bitmask prefix rank -> bit-exact token order, 8x faster than serial tid==0!
+    if (use_bitmask) {
+        for (int i = tid; i < total_slots; i += blockDim.x) {
+            int e = topk_ids[i];
+            if (e >= 0 && e < E) {
+                int tok = (top_k == 10) ? ((i * 205) >> 11) : (i / top_k);
+                int rnk = i - tok * top_k;
+                uint32_t below = (1u << tok) - 1u;
+                int dst = s_cur[e] + __popc(s_tmask[e] & below);
+                gather_tok[dst] = tok;
+                gather_wt[dst]  = topk_weights[i];
+                if (gather_rank != nullptr) gather_rank[dst] = rnk;
+            }
+        }
+    } else if (tid == 0) {
         for (int i = 0; i < total_slots; ++i) {
             int e = topk_ids[i];
             if (e >= 0 && e < E) {
@@ -801,12 +878,8 @@ __global__ __launch_bounds__(128, LB) void moe_w2_kmajor_sparse_dedup_lean128_k(
     const uint8_t* __restrict__ w2_sc4_pk = nullptr,
     const uint32_t* __restrict__ w2_sc4_meta = nullptr)
 {
-    int ui = blockIdx.y;
-    if (ui >= *d_num_tiles) return;
-    int expert_id = tile_ids[ui];
-    int off       = tile_offs[ui];
-    int cnt       = tile_cnts[ui];
-    if (cnt <= 0) return;
+    int num_tiles = *d_num_tiles;
+    if (blockIdx.y >= num_tiles) return;
 
     int num_stripes = latent_dim >> 8; // 3
     int sp          = blockIdx.x / num_stripes;
@@ -820,7 +893,7 @@ __global__ __launch_bounds__(128, LB) void moe_w2_kmajor_sparse_dedup_lean128_k(
     int n_abs_hi    = n_abs_lo + 8;
     if (n_abs_lo >= latent_dim) return;
 
-    int num_bk   = hidden_dim >> 5; // 128
+    int num_bk   = hidden_dim >> 5; // 64 (Nano TP=2) or 128
     int bk_start = (sp * num_bk) / split_k;
     int bk_end   = ((sp + 1) * num_bk) / split_k;
     int bk_span  = bk_end - bk_start;
@@ -835,6 +908,12 @@ __global__ __launch_bounds__(128, LB) void moe_w2_kmajor_sparse_dedup_lean128_k(
     __align__(16) __shared__ uint32_t s_meta[USE_SC4 ? MAX_BK_SPAN : 1];
     __align__(16) __shared__ uint8_t  s_code[2][STAGE_ROWS][128];
     __align__(16) __shared__ __nv_bfloat16 s_x_full[SX_FULL ? M_CAP : 1][SX_FULL ? (MAX_BK_SPAN * 32) : 1];
+
+    for (int ui = blockIdx.y; ui < num_tiles; ui += gridDim.y) {
+    int expert_id = tile_ids[ui];
+    int off       = tile_offs[ui];
+    int cnt       = tile_cnts[ui];
+    if (cnt <= 0) continue;
 
     const W2StripeK32* exp_base = w2_kmajor + static_cast<int64_t>(expert_id) * num_bk * num_stripes;
     if (tid < cnt && tid < M_CAP) {
@@ -886,7 +965,8 @@ __global__ __launch_bounds__(128, LB) void moe_w2_kmajor_sparse_dedup_lean128_k(
     }
     if (nrows == 0) {
         cp_async_wait<0>();
-        return;
+        if (ui + gridDim.y < num_tiles) __syncthreads();
+        continue;
     }
 
     if constexpr (SX_FULL) {
@@ -998,6 +1078,8 @@ __global__ __launch_bounds__(128, LB) void moe_w2_kmajor_sparse_dedup_lean128_k(
                 if (acc_hi[m] != 0.0f) atomicAdd(&out_accum_f32[static_cast<int64_t>(s_tok[m]) * latent_dim + n_abs_hi], acc_hi[m] * wt);
             }
         }
+    }
+    if (ui + gridDim.y < num_tiles) __syncthreads();
     }
 }
 
@@ -6904,7 +6986,7 @@ void dispatch_moe_prefill_v4_impl(
     // Skipping w1_small_dev at T >= 256 eliminates ~206ms on 16K prefill with zero accuracy loss!
     const int small_max = (env_moe_pf_small_max >= 0)
         ? env_moe_pf_small_max
-        : (qmma_mode ? 0 : ((T >= 256) ? 0 : MOE_SMALL_MAX_M));
+        : (qmma_mode ? 0 : ((T >= 33) ? 0 : MOE_SMALL_MAX_M));
     const bool fast_glue = use_moe_pf_fast_glue();
     if (fast_glue) {
         moe_prefill_bucket_hist_k<<<48, 256, 0, stream>>>(topk_ids, total_slots, E, g_cbuf.d_hist);
@@ -8329,8 +8411,13 @@ void launch_moe_mxfp4_latent(
             }
         } else if (want_nano_t4) {
             constexpr int NUM_STRIPES = 3;
-            constexpr int SPLIT_K     = 8;
-            dim3 grid_w2(NUM_STRIPES * SPLIT_K, total_slots);
+            static const int env_nano_w2_sk = []() {
+                const char* e = std::getenv("NC_NANO_W2_SK");
+                return e ? std::atoi(e) : 0;
+            }();
+            const int SPLIT_K = (env_nano_w2_sk > 0) ? env_nano_w2_sk : ((T <= 12) ? 8 : 4);
+            const int w2_gy   = (T <= 8) ? total_slots : std::min(total_slots, 64);
+            dim3 grid_w2(NUM_STRIPES * SPLIT_K, w2_gy);
             const bool sc4_on = use_w2_sc4() && (experts.w2_sc4_pk != nullptr) && (experts.w2_sc4_meta != nullptr);
             const bool sx_on  = use_w2_sx();
             if (sc4_on && sx_on) {
