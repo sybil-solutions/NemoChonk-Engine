@@ -9710,7 +9710,13 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     if (weights_.cfg.is_nano() && tp_.world() == 2) {
         const bool nano_prio_on = env_node_prio_str ? (std::atoi(env_node_prio_str) != 0) : true;
         if (nano_prio_on && total_rows >= 2 && total_rows <= 32) {
-            instantiate_nano_trunk_graph(graph, total_rows, 1, out_exec, 1, 0, -2, 1);
+            static const int env_tp2_w1_hi = []() {
+                const char* e = std::getenv("NC_NANO_TP2_W1_PRIO_HI");
+                return e ? std::atoi(e) : 1;
+            }();
+            const int w1_hi = (env_tp2_w1_hi != 0) ? 1 : 0;
+            const int m_pri = w1_hi ? -2 : -5;
+            instantiate_nano_trunk_graph(graph, total_rows, 1, out_exec, w1_hi, 0, m_pri, w1_hi);
             return;
         }
         NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));

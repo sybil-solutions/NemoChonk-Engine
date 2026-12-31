@@ -185,6 +185,106 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 //   select top-10 by keys (ties broken by lower expert id)
 //   weights[k] = (scores[id_k] / sum(scores[id])) * routed_scale (3.16)
 // ============================================================================
+// Dedicated register-kept top-k kernel for num_experts <= 512 (160B SMEM vs 4256B, double-buffered 1 sync/k!)
+__global__ void __launch_bounds__(128) sigmoid_bias_topk_reg512_k(
+    const float* __restrict__ logits,
+    const float* __restrict__ router_bias,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int T, int num_experts, int top_k, float routed_scale,
+    bool bias_in_logit_space)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+
+    __shared__ int32_t s_ids[16];
+    __shared__ float   s_wts[16];
+    __shared__ float   s_best_val[2][4];
+    __shared__ int32_t s_best_idx[2][4];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* row = logits + static_cast<int64_t>(t) * num_experts;
+
+    float sc[4], kv[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int e = tid + j * 128;
+        if (e < num_experts) {
+            float lg = row[e];
+            float s0 = sigmoidf_fast(lg);
+            sc[j] = s0;
+            kv[j] = (bias_in_logit_space ? lg : s0) + router_bias[e];
+        } else {
+            sc[j] = 0.0f;
+            kv[j] = -FLT_MAX;
+        }
+    }
+
+    for (int k = 0; k < top_k; ++k) {
+        const int buf = k & 1;
+        float best_v = kv[0];
+        int32_t best_i = tid;
+        #pragma unroll
+        for (int j = 1; j < 4; ++j) {
+            int e = tid + j * 128;
+            if (kv[j] > best_v || (kv[j] == best_v && e < best_i)) {
+                best_v = kv[j];
+                best_i = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            s_best_val[buf][warp] = best_v;
+            s_best_idx[buf][warp] = best_i;
+        }
+        __syncthreads();
+
+        float bv = s_best_val[buf][0];
+        int32_t bi = s_best_idx[buf][0];
+        #pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            float wv = s_best_val[buf][w];
+            int32_t wi = s_best_idx[buf][w];
+            if (wv > bv || (wv == bv && wi < bi)) {
+                bv = wv;
+                bi = wi;
+            }
+        }
+        if (bi < 0 || bi >= num_experts) {
+            if (tid == 0) {
+                s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
+                s_wts[k] = 0.0f;
+            }
+        } else if ((bi & 127) == tid) {
+            int j = bi >> 7;
+            s_ids[k] = bi;
+            s_wts[k] = isfinite(sc[j]) ? sc[j] : 0.0f;
+            kv[j] = -FLT_MAX;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < top_k; ++k) wsum += s_wts[k];
+        float scale = (wsum > 1e-20f) ? (routed_scale / wsum) : 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            topk_ids[static_cast<int64_t>(t) * top_k + k]     = s_ids[k];
+            topk_weights[static_cast<int64_t>(t) * top_k + k] = s_wts[k] * scale;
+        }
+    }
+}
+
 __global__ void sigmoid_bias_topk_kernel_cutlass(
     const float* __restrict__ logits,      // [T, 512]
     const float* __restrict__ router_bias, // [512]
@@ -8135,8 +8235,13 @@ void launch_sigmoid_bias_topk(
     bool bias_in_logit_space)
 {
     if (T <= 0) return;
-    sigmoid_bias_topk_kernel_cutlass<<<T, 128, 0, stream>>>(
-        logits, router_bias, topk_ids, topk_weights, T, num_experts, top_k, routed_scale, bias_in_logit_space);
+    if (num_experts <= 512 && top_k <= 16) {
+        sigmoid_bias_topk_reg512_k<<<T, 128, 0, stream>>>(
+            logits, router_bias, topk_ids, topk_weights, T, num_experts, top_k, routed_scale, bias_in_logit_space);
+    } else {
+        sigmoid_bias_topk_kernel_cutlass<<<T, 128, 0, stream>>>(
+            logits, router_bias, topk_ids, topk_weights, T, num_experts, top_k, routed_scale, bias_in_logit_space);
+    }
 }
 
 void launch_moe_mxfp4_latent(

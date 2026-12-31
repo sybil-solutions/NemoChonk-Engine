@@ -5369,9 +5369,10 @@ void launch_rdma_allreduce_bf16_rs_ag(
         const int dual_rail    = (ch.num_rails >= 2 && q_bytes >= ch.dual_rail_bytes) ? 1 : 0;
 
         if (env_pipe_cont) {
+            const int pg = (ch.world == 2) ? 48 : 32;
             // Continuous sliding-window pipeline across all num_pairs (base seq advances once at the end!)
-            rdma_pipe_pack_rs_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in + off, q_el, 0u, 1);
-            rdma_pipe_pack_rs_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in + off + pipe_macro, q_el, 1u, 1);
+            rdma_pipe_pack_rs_nospin_kernel_cutlass<<<pg, 256, 0, stream>>>(ch, in + off, q_el, 0u, 1);
+            rdma_pipe_pack_rs_nospin_kernel_cutlass<<<pg, 256, 0, stream>>>(ch, in + off + pipe_macro, q_el, 1u, 1);
 
             for (size_t p = 0; p < num_pairs; ++p) {
                 const uint32_t boff = static_cast<uint32_t>(p * 4ULL);
@@ -5383,17 +5384,17 @@ void launch_rdma_allreduce_bf16_rs_ag(
                 __nv_bfloat16*       out1 = out + p_off + pipe_macro;
 
                 rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 0u, dual_rail);
-                rdma_pipe_reduce_post_ag_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in0, out0, q_el, boff + 0u, boff + 2u, 1);
+                rdma_pipe_reduce_post_ag_nospin_kernel_cutlass<<<pg, 256, 0, stream>>>(ch, in0, out0, q_el, boff + 0u, boff + 2u, 1);
                 rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 1u, dual_rail);
-                rdma_pipe_reduce_post_ag_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in1, out1, q_el, boff + 1u, boff + 3u, is_last ? 0 : 1);
+                rdma_pipe_reduce_post_ag_nospin_kernel_cutlass<<<pg, 256, 0, stream>>>(ch, in1, out1, q_el, boff + 1u, boff + 3u, is_last ? 0 : 1);
 
                 rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 2u, dual_rail);
-                rdma_pipe_unpack_ag_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, out0, q_el, boff + 2u, -1);
+                rdma_pipe_unpack_ag_nospin_kernel_cutlass<<<pg, 256, 0, stream>>>(ch, out0, q_el, boff + 2u, -1);
                 if (!is_last) {
                     // Slot 0 is provably free (all ranks finished REDUCE(p,0) before AG0 arrived) -> start next pair RS0!
                     const size_t nxt_off = p_off + 2ULL * pipe_macro;
                     rdma_pipe_wait_tx_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 4u);
-                    rdma_pipe_pack_rs_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in + nxt_off, q_el, boff + 4u, 1);
+                    rdma_pipe_pack_rs_nospin_kernel_cutlass<<<pg, 256, 0, stream>>>(ch, in + nxt_off, q_el, boff + 4u, 1);
                 } else {
                     // Final-pair epilogue barrier: post final AG1 only after UNPACK_AG0 completes!
                     rdma_pipe_post_ag_only_kernel_cutlass<<<1, 32, 0, stream>>>(ch, q_bytes, boff + 3u);

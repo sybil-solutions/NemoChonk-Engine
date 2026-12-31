@@ -5375,6 +5375,8 @@ void launch_linear(
             } else if (M == 1) {
                 if (accumulate_y) gemv_bf16_kernel_cutlass<1, true, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K);
                 else              gemv_bf16_kernel_cutlass<1, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K);
+            } else if (!accumulate_y && M <= 4 && W.K == 3072 && W.N <= 192 && env_smalln_sk() && g_smalln_sk_part != nullptr) {
+                dispatch_bf16_tc<false, false>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K, stream);
             } else if (M <= 4) {
                 if (accumulate_y) gemv_bf16_kernel_cutlass<4, true, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K);
                 else              gemv_bf16_kernel_cutlass<4, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K);
