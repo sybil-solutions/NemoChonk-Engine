@@ -1020,7 +1020,8 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     cudaStream_t stream,
     bool long_ctx = false,
     int total_rows = 0,
-    int n_heads = 16);
+    int n_heads = 16,
+    bool allow_short_tc = false);
 
 // ============================================================================
 // 5. Latent Shortcut MoE (512 Experts, Top-10, MXFP4) (src/kernels/moe_kernels.cu)
@@ -1201,6 +1202,10 @@ int launch_test_wave5_dsa_khoist_h4(cudaStream_t stream);
 int launch_test_wave4_pca_xgrp16(cudaStream_t stream);
 void set_nano_pdl_override(int mode);
 int launch_test_wave6_sm121_pdl_graph(cudaStream_t stream);
+int launch_test_wave7_p12_bn16(cudaStream_t stream);
+int launch_test_wave7_moe_dedup_w2(cudaStream_t stream);
+int launch_test_wave7_smqa_short_tc(cudaStream_t stream);
+int launch_test_wave7_pca_tc16(cudaStream_t stream);
 int launch_test_r9_sb_exc4_parity(cudaStream_t stream);
 int launch_test_r6_w1_2np_parity(cudaStream_t stream);
 int launch_test_r6_qmma_ind_a_parity(cudaStream_t stream);

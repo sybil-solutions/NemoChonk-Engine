@@ -15857,6 +15857,17 @@ int main(int argc, char** argv) {
             int d73a = launch_test_wave6_sm121_pdl_graph(stream);
             check_pass("73A: SM121a PDL 32-node CUDA Graph UseNodePriority parity (0 bit_diffs)", d73a == 0, d73a, "bit_diffs");
         }
+        {
+            std::printf("\n[Suite 74] Wave 7: bf16_p12 BN16, Parallel Bitmask Dedup + W2 v2, Short-Ctx SMQA TC, 1-Pass PCA TC16\n");
+            int d74a = launch_test_wave7_p12_bn16(stream);
+            check_pass("74A: bf16_p12 BN=16 dual + routed_up parity (0 bit_diffs)", d74a == 0, d74a, "bit_diffs");
+            int d74bc = launch_test_wave7_moe_dedup_w2(stream);
+            check_pass("74B/C: Parallel bitmask dedup (0 bit_diffs) + W2 v2 persistent/SK parity", d74bc == 0, d74bc, "errs");
+            int d74d = launch_test_wave7_smqa_short_tc(stream);
+            check_pass("74D: Short-context 16-head SMQA TC 1-pass/split-K parity (rel_l2 < 3e-3)", d74d == 0, d74d, "errs");
+            int d74e = launch_test_wave7_pca_tc16(stream);
+            check_pass("74E: 1-Pass FP16-TC PCA-256 shortlist B=8..16 parity (recall >= 99.5%)", d74e == 0, d74e, "errs");
+        }
     }
 
     cublasLtDestroy(lt);
