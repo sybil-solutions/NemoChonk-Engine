@@ -4686,7 +4686,7 @@ void launch_linear(
             // while keeping lm_head (369M > 50M) on scalar (241 GB/s) and Nano-95B (dim=3072) 100% untouched!
             const bool is_flash_m34_tc =
                 (M >= 3 && M <= 4) && W.mx8_rebase_ok &&
-                (W.N == 5632 || W.K == 5632 || W.K == 11264) &&
+                (W.N == 5632 || W.K == 5632 || W.K == 11264 || W.N == 3072 || W.K == 3072) &&
                 (static_cast<int64_t>(W.N) * static_cast<int64_t>(W.K) <= 50000000LL);
             const bool can_sb_sc = !accumulate_y && use_mx8_sb() && (W.K == 3072) && ((W.N % 32) == 0) &&
                                    (W.mx8_sb_tiles != nullptr) && (W.mx8_sb_meta != nullptr);

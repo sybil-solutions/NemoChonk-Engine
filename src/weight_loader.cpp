@@ -912,7 +912,7 @@ bool load_linear_pieces(
             const char* e = std::getenv("NC_ENABLE_R4_SIDECARS");
             return e ? (std::atoi(e) != 0) : true;
         }();
-        if (env_r4_sidecars && K == 3072 && (N % 32) == 0 && N >= 2048) {
+        if (env_r4_sidecars && K == 3072 && (N % 32) == 0 && N >= 1536) {
             out.mx8_sb_tiles = alloc_gpu(w, mx8_sb3072_tiles_bytes(N));
             out.mx8_sb_meta  = static_cast<uint8_t*>(alloc_gpu(w, mx8_sb3072_meta_bytes(N)));
             launch_build_mx8_sb3072(out, out.mx8_sb_tiles, out.mx8_sb_meta, stream);

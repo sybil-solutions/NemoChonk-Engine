@@ -478,8 +478,8 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.normed_a       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
     const int normed_b_rows = fitq2_tp4_seq ? std::min(B, 2048) : B;
     scratch_.normed_b       = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(normed_b_rows) * D * 2));
-    if (tp == 4 && D == 5632) {
-        const size_t max_owned = static_cast<size_t>(B / 4 + 128);
+    if ((tp == 4 && D == 5632) || (tp == 2 && D == 3072)) {
+        const size_t max_owned = static_cast<size_t>(B / tp + 128);
         scratch_.normed_a_owned         = static_cast<__nv_bfloat16*>(alloc(max_owned * D * 2));
         scratch_.normed_b_owned         = static_cast<__nv_bfloat16*>(alloc(max_owned * D * 2));
         scratch_.normed_ffn_owned       = static_cast<__nv_bfloat16*>(alloc(max_owned * D * 2));
@@ -2702,7 +2702,7 @@ void NemoChonkEngine::run_shared_expert(
         launch_fitq_ffn_pair(ffn_normed, moe.shared_w1, moe.shared_w2, out, T, weights_.cfg.clamp_scale, st,
                              sh_wdq, sh_wdq_bytes);
     } else {
-        const bool fused_sh_r2 = (!tp_.active() && g_r6_sh_relu2 != 0 && T <= 32 &&
+        const bool fused_sh_r2 = (g_r6_sh_relu2 != 0 && T <= 32 &&
                                   launch_linear_mx8_sb_relu2(ffn_normed, moe.shared_w1, scratch_.ffn_inter,
                                                              T, weights_.cfg.clamp_scale, st));
         if (fused_sh_r2) {
@@ -3067,13 +3067,15 @@ void NemoChonkEngine::forward_trunk_range(
         (static_cast<size_t>(T) * cfg.dim * sizeof(__nv_bfloat16) <= tp_.rdma_max_bytes());
     const bool cursor_seq_ok =
         is_fitq2_model && env_fitq2_cursor_seq && (start_block >= 0) && (end_block <= n_blocks);
+    const bool is_nano_tp2_seq = (tp_.world() == 2) && (cfg.dim == 3072);
     const bool seq_prefill_eligible =
         tp_.active() && tp_.rdma_active() && (rdma_stream_ != nullptr) &&
-        (tp_.world() == 4) && (cfg.dim == 5632) && (cfg.num_residual_streams == 3) &&
+        (((tp_.world() == 4) && (cfg.dim == 5632)) || is_nano_tp2_seq) &&
+        (cfg.num_residual_streams == 3) &&
         (scratch_.normed_b_owned != nullptr) &&
         !rdma_fused_single_pre && !record_spec_snapshots &&
         (((start_block == 0) && (end_block == n_blocks)) || cursor_seq_ok) &&
-        (dense_prefill_mx8_mask_ == 0) && (T >= 512) &&
+        (dense_prefill_mx8_mask_ == 0) && (T >= tp_.world() * 128) &&
         (!is_fitq2_model ||
          (env_fitq2_seq_prefill && ((cfg.moe_latent_dim / 4) % 128 == 0) &&
           (scratch_.w_dequant != nullptr) && (scratch_.w_dequant_bytes >= (80ULL << 20))));
@@ -3154,7 +3156,10 @@ void NemoChonkEngine::forward_trunk_range(
     int precomputed_shortcut_block = -1;
     int qp_smqa_ready_block        = -1;
     bool next_mixer_fp8_ready      = false;
-    const int seq_n_owned_padded   = (T / 512) * 128 + (((T % 512) > 0) ? (((T % 512) + 3) / 4) : 0);
+    const int seq_world            = std::max(1, tp_.world());
+    const int seq_macro            = seq_world * 128;
+    const int seq_pair_rows        = 2 * seq_macro;
+    const int seq_n_owned_padded   = (T / seq_macro) * 128 + (((T % seq_macro) > 0) ? (((T % seq_macro) + seq_world - 1) / seq_world) : 0);
     // Disjoint transient Option-C K128 scratch layout inside 128 MiB scratch_.w_dequant (0 extra VRAM!):
     //   [ 0 .. 12 MiB): shared_w2 (10.09 MiB)
     //   [12 .. 16 MiB): K-sliced routed_up (2.16 MiB)
@@ -3894,26 +3899,27 @@ void NemoChonkEngine::forward_trunk_range(
                     return e ? (std::atoi(e) != 0) : true;
                 }();
                 const bool pipe_next_gdp =
+                    !is_nano_tp2_seq &&
                     (bi + 1 < end_block) && (weights_.blocks[bi + 1].spec.mixer == MixerType::GDP) &&
                     (p2_num_pairs_tot >= 2);
                 const bool use_pipe_shared = env_v6_pipe_shared && (p2_num_pairs_tot >= 2);
 
-                if (use_pipe_shared && T >= 3072) {
+                if (use_pipe_shared && T >= 3 * seq_pair_rows) {
                     static const bool env_p7a_stripe_v2 = []() {
                         const char* e = std::getenv("NC_P7A_STRIPE_V2");
                         return e ? (std::atoi(e) != 0) : true;
                     }();
                     const bool use_stripe_v2 = env_p7a_stripe_v2 && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
                     const int T0   = use_stripe_v2
-                        ? ((T >= 7168) ? 2048 : 1024)
-                        : ((T >= 6144) ? 2048 : 1024);
+                        ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                        : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows);
                     const int T1   = use_stripe_v2
-                        ? ((T >= 5120) ? 2048 : 1024)
-                        : ((T >= 6144) ? 3072 : 1024);
+                        ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                        : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows);
                     const int T01  = T0 + T1;
                     const int T2   = T - T01;
-                    const int own0 = T0 / 4;
-                    const int own1 = T01 / 4;
+                    const int own0 = T0 / seq_world;
+                    const int own1 = T01 / seq_world;
                     const size_t wide_row_elems = static_cast<size_t>(cfg.num_residual_streams) * cfg.dim;
 
                     static const bool env_p7a_stage23_v2 = []() {
@@ -4274,7 +4280,7 @@ void NemoChonkEngine::forward_trunk_range(
                     const int p_s0  = std::max(1, p2_num_pairs_tot / 2);
                     const int T0    = p_s0 * p2_rows_per_pair;
                     const int T1    = T - T0;
-                    const int own0  = T0 / 4;
+                    const int own0  = T0 / seq_world;
                     const size_t wide_row_elems = static_cast<size_t>(cfg.num_residual_streams) * cfg.dim;
 
                     double pf_ts0 = pf_sync_ms();
@@ -4488,15 +4494,15 @@ void NemoChonkEngine::forward_trunk_range(
                     }();
                     const bool use_stripe_v2_n = env_p7a_stripe_v2_n && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
                     const int T0   = use_stripe_v2_n
-                        ? ((T >= 7168) ? 2048 : 1024)
-                        : ((T >= 6144) ? 2048 : 1024);
+                        ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                        : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows);
                     const int T1   = use_stripe_v2_n
-                        ? ((T >= 5120) ? 2048 : 1024)
-                        : ((T >= 6144) ? 3072 : 1024);
+                        ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                        : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows);
                     const int T01  = T0 + T1;
                     const int T2   = T - T01;
-                    const int own0 = T0 / 4;
-                    const int own1 = T01 / 4;
+                    const int own0 = T0 / seq_world;
+                    const int own1 = T01 / seq_world;
                     const size_t wide_row_elems = static_cast<size_t>(cfg.num_residual_streams) * cfg.dim;
                     const auto& nb_smqa = weights_.blocks[bi + 1].smqa;
                     const uint4* cached_smqa_optc = nullptr;
@@ -4671,7 +4677,7 @@ void NemoChonkEngine::forward_trunk_range(
                             T, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
                     } else if (env_v6_pipe_dense) {
                         const size_t wide_row_elems = static_cast<size_t>(cfg.num_residual_streams) * cfg.dim;
-                        const int own0 = split_rows / 4;
+                        const int own0 = split_rows / seq_world;
                         if (use_a8_next_gdp && pipe_next_gdp) {
                             const auto& nb_gdp = weights_.blocks[bi + 1].gdp;
                             NC_CUDA_CHECK(cudaStreamWaitEvent(rdma_stream_, stripe0_gemm_done_ev_, 0));
@@ -6404,7 +6410,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_);
             if (blk.spec.ffn == FfnType::DENSE) {
-                const bool fused_dn_r2 = (!tp_.active() && g_r6_sh_relu2 != 0 && total_rows <= 32 &&
+                const bool fused_dn_r2 = (g_r6_sh_relu2 != 0 && total_rows <= 32 &&
                                           launch_linear_mx8_sb_relu2(scratch_.normed_ffn, blk.dense_ffn.w1, scratch_.ffn_inter,
                                                                      total_rows, cfg.clamp_scale, main_stream_));
                 if (!fused_dn_r2) {
@@ -10219,7 +10225,7 @@ void NemoChonkEngine::forward_trunk_lanes(
 
             if (blk.spec.ffn == FfnType::DENSE) {
                 const int local_dense_h = cfg.local_dense_hidden(weights_.rt.tp_world);
-                const bool fused_dn_r2 = (!tp_.active() && g_r6_sh_relu2 != 0 && total_rows <= 32 &&
+                const bool fused_dn_r2 = (g_r6_sh_relu2 != 0 && total_rows <= 32 &&
                                           launch_linear_mx8_sb_relu2(scratch_.normed_ffn, blk.dense_ffn.w1, scratch_.ffn_inter,
                                                                      total_rows, cfg.clamp_scale, main_stream_));
                 if (!fused_dn_r2) {
