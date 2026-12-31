@@ -3644,9 +3644,9 @@ __global__ void dist_draft_finalize_kernel_cutlass(
 __global__ void pca_dist_pack_pairs_kernel_cutlass(
     const int32_t* __restrict__ short_ids,     // [B_d, K_local] local indices [0..vocab_local-1]
     const float* __restrict__ short_logits,    // [B_d, K_local] exact MXFP8/FITQ2 FP32 logits
-    int K_local, int vocab_row0,
+    int K_local, int out_stride, int vocab_row0,
     const DraftLaneDesc* __restrict__ descs,
-    RdmaSparsePair* __restrict__ out_pairs,    // [B_d, K_local]
+    RdmaSparsePair* __restrict__ out_pairs,    // [B_d, out_stride]
     int32_t* __restrict__ out_cnts,            // [B_d]
     int32_t* __restrict__ out_prop_slots,      // [B_d]
     bool local_minp_prefilter)
@@ -3659,7 +3659,7 @@ __global__ void pca_dist_pack_pairs_kernel_cutlass(
 
     const int32_t* ids_b = short_ids    + static_cast<int64_t>(b) * K_local;
     const float*   lgt_b = short_logits + static_cast<int64_t>(b) * K_local;
-    RdmaSparsePair* dst  = out_pairs    + static_cast<int64_t>(b) * K_local;
+    RdmaSparsePair* dst  = out_pairs    + static_cast<int64_t>(b) * out_stride;
 
     const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
     const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * DRAFT_PROP_STRIDE + d.draft_depth);
@@ -4636,9 +4636,11 @@ void launch_pca_draft_dist_local(
         }
     }
 
+    // 0-ULP exact deterministic local min_p pre-filter works identically for MXFP8, BF16, and FITQ2!
     const bool use_local_minp_pf = (lm_head_local.mode == WeightQuantMode::FITQ2);
+    const int pack_stride = (K_local > 0) ? K_local : eff_K;
     pca_dist_pack_pairs_kernel_cutlass<<<B_d, 256, 0, stream>>>(
-        d_pca_short_ids, d_pca_short_logits, eff_K, pca.vocab_row0,
+        d_pca_short_ids, d_pca_short_logits, eff_K, pack_stride, pca.vocab_row0,
         d_draft_descs, out_local_pairs, out_local_cnts, out_row_prop_slots, use_local_minp_pf);
 }
 

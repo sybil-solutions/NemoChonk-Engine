@@ -1105,10 +1105,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     set_smqa_fitq2_r13_opt(weights_.lm_head.mode == WeightQuantMode::FITQ2 && (tp_.world() == 2 || tp_.world() == 4));
     // Round 8 (Astra #5): Enable dense score + 3-pass register radix DSA on Nano (H=4, 2.32-2.73x faster @ 4K-12K, exact parity!).
     set_dsa_dense_fast_override(!is_flash_tp ? 1 : -1);
-    set_wide_residual_vec4_opt(weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() >= 2);
+    set_wide_residual_vec4_opt(tp_.world() >= 2 && env_bool("NC_FITQ2_WIDE_VEC4", true));
     const bool is_fitq2_tp4_init  = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
     const bool is_fitq2_tp24_init = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2 || tp_.world() == 4);
-    set_rdma_wide_vec4_opt(is_fitq2_tp24_init && env_bool("NC_FITQ2_WIDE_VEC4", true));
+    set_rdma_wide_vec4_opt((is_fitq2_tp24_init || is_nano_tp) && env_bool("NC_FITQ2_WIDE_VEC4", true));
     const bool fitq2_m64_on      = is_fitq2_tp24_init && env_bool("NC_FITQ2_MOE_M64", true);
     set_fitq_moe_m64(fitq2_m64_on);
     set_fitq_moe_og10(fitq2_m64_on && env_bool("NC_FITQ2_MOE_K128", true) &&
@@ -1143,31 +1143,29 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             tp_.rdma_active() && ((weights_.cfg.dim % (rt.tp_world * 8)) == 0);
         enable_dist_stoch_verify_ = env_bool("NC_DIST_STOCH_VERIFY", true) &&
             tp_.rdma_active() && weights_.rt.enable_sharded_lm_head;
-        int pf_kb = is_flash_tp ? 1536 : 0;
+        int pf_kb = (is_flash_tp || is_nano_tp) ? 1536 : 0;
         if (const char* e = std::getenv("NC_RDMA_L2PF_KB")) pf_kb = std::max(0, std::atoi(e));
         rdma_l2pf_bytes_ = tp_.rdma_active() ? static_cast<uint32_t>(pf_kb * 1024) : 0u;
-        const bool is_fitq2_tp24_pf = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (rt.tp_world == 2 || rt.tp_world == 4) && tp_.rdma_active();
+        const bool is_fitq2_tp24_pf = ((weights_.lm_head.mode == WeightQuantMode::FITQ2) || is_nano_tp) &&
+                                      (rt.tp_world == 2 || rt.tp_world == 4) && tp_.rdma_active();
         pf_plan_ctas_ = is_fitq2_tp24_pf ? 16 : 0;
         pf_plan_kib_  = 4096;
         if (const char* e = std::getenv("NC_PF_CTAS")) pf_plan_ctas_ = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("NC_PF_KB"))   pf_plan_kib_  = static_cast<uint32_t>(std::max(0, std::atoi(e)));
-        if (is_flash_tp) {
-            weights_.rt.enable_flash_tc_prefill = env_bool("NC_FLASH_TC_PREFILL", true);
+        if (is_flash_tp || is_nano_tp) {
+            weights_.rt.enable_flash_tc_prefill = is_flash_tp && env_bool("NC_FLASH_TC_PREFILL", true);
             tp4_trunk_graph_enabled_ = env_bool("NC_TP4_CUDA_GRAPHS", true) &&
                 tp_.rdma_active() && weights_.rt.enable_fused_ar_wide && weights_.rt.enable_coalesced_moe_ar;
             tp4_mtp_graph_enabled_ = env_bool("NC_TP4_MTP_GRAPHS", true) &&
                 tp4_trunk_graph_enabled_ && weights_.rt.enable_sharded_lm_head;
         } else {
-            // Nano TP=2: transport + generic TP fast paths ON; Flash-specific TC prefill & TP4 graph emitters OFF.
             weights_.rt.enable_flash_tc_prefill = false;
             tp4_trunk_graph_enabled_ = false;
             tp4_mtp_graph_enabled_ = false;
         }
         if (rt.tp_world == 2 || rt.tp_world == 4) {
-            // TP2: env opt-in default 0; world4: unchanged default 1.
-            // Independent of NC_STREAM_PRIO; read_exact() keeps its 200 ms fallback.
             const char* e = std::getenv("NC_TP_SPIN");
-            g_tp_recv_spin = nc::parse_tp_recv_spin_env(e, rt.tp_world);
+            g_tp_recv_spin = e ? (std::atoi(e) != 0) : (is_nano_tp ? true : nc::parse_tp_recv_spin_env(e, rt.tp_world));
         }
         std::printf("[engine] Model Profile: %s (TP=%d, rank=%d) | TP patches: rdma_mesh=%d, l2pf=%uKiB, coalesce_moe_ar=%d, "
                     "fused_ar_wide=%d, shard_moe_up=%d, shard_moe_pre=%d, shard_mtp=%d, dist_stoch=%d, flash_tc_prefill=%d, mx8=0x%x, qmma=%d, "
@@ -2527,7 +2525,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
     } else {
         const __nv_bfloat16* down_ptr = static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data) +
                                         static_cast<size_t>(rank) * static_cast<size_t>(L_local) * D;
-        if (env_v5_fuse_moe_pre && D == 5632 && T >= 1 && T <= 8 &&
+        if (env_v5_fuse_moe_pre && (D == 5632 || D == 3072) && T >= 1 && T <= 8 &&
             moe.routed_down_proj.mode == WeightQuantMode::BF16) {
             // Round 5 Decode Roofline: Single 512-CTA fused dual K-cooperative GEMV (eliminates 36 launches & wave tails!)
             launch_linear_bf16_dual_kcoop(
@@ -6478,9 +6476,10 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool is_fitq2_tp24    = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp == 2 || tp == 4);
-    const bool use_ar_v2        = env_fitq2_ar_v2 && is_fitq2_tp24 && (total_rows <= 32);
-    const bool use_fuse_ar_a8   = use_ar_v2 && env_fitq2_fuse_ar_a8 && (total_rows <= (env_fitq2_decode_m32 ? 32 : 16));
-    const bool use_fuse_moe_f32 = use_ar_v2 && env_fitq2_fuse_moe_f32 && (total_rows <= 16);
+    const bool is_nano_tp2_dec  = weights_.cfg.is_nano() && (tp == 2);
+    const bool use_ar_v2        = env_fitq2_ar_v2 && (is_fitq2_tp24 || is_nano_tp2_dec) && (total_rows <= 32);
+    const bool use_fuse_ar_a8   = use_ar_v2 && is_fitq2_tp24 && env_fitq2_fuse_ar_a8 && (total_rows <= (env_fitq2_decode_m32 ? 32 : 16));
+    const bool use_fuse_moe_f32 = use_ar_v2 && is_fitq2_tp24 && env_fitq2_fuse_moe_f32 && (total_rows <= 16);
 
     uint32_t* main_a8_q = nullptr;
     float* main_a8_sc = nullptr;
@@ -6523,8 +6522,11 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         const char* e = std::getenv("NC_FITQ2_SPLIT_AR1_MIN_T");
         return e ? std::atoi(e) : 5;
     }();
-    static const int env_fitq2_split_ar1_max_t =
-        nc::parse_split_ar1_max_t_env(std::getenv("NC_FITQ2_SPLIT_AR1_MAX_T"), tp);
+    static const int env_fitq2_split_ar1_max_t = [&]() {
+        const char* e = std::getenv("NC_FITQ2_SPLIT_AR1_MAX_T");
+        if (e) return nc::parse_split_ar1_max_t_env(e, tp);
+        return weights_.cfg.is_nano() ? 32 : nc::parse_split_ar1_max_t_env(nullptr, tp);
+    }();
 
     for (int bi = 0; bi < n_blocks; ++bi) {
         const auto& blk = weights_.blocks[bi];
@@ -9595,6 +9597,15 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     // TP2: env-only opt-in, default OFF. TP4: default ON unless NC_FITQ2_GRAPH_NODE_PRIO=0.
     // NC_STREAM_PRIO only affects stream creation priority and is intentionally independent.
     const char* env_node_prio_str = std::getenv("NC_FITQ2_GRAPH_NODE_PRIO");
+    if (weights_.cfg.is_nano() && tp_.world() == 2) {
+        const bool nano_prio_on = env_node_prio_str ? (std::atoi(env_node_prio_str) != 0) : true;
+        if (nano_prio_on && total_rows >= 2 && total_rows <= 32) {
+            instantiate_nano_trunk_graph(graph, total_rows, 1, out_exec, 1, 0, -2, 1);
+            return;
+        }
+        NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));
+        return;
+    }
     const bool env_node_prio = nc::parse_graph_node_prio_env(env_node_prio_str, tp_.world());
     const bool use_node_prio = nc::graph_node_prio_gate(
         tp_.world(), weights_.lm_head.mode == WeightQuantMode::FITQ2,
@@ -10566,7 +10577,7 @@ void NemoChonkEngine::forward_mtp_cache_only_layer(
     const bool row_par = (row_par_override >= 0)
         ? (row_par_override != 0)
         : (env_mtp_row_par &&
-           weights_.lm_head.mode == WeightQuantMode::FITQ2 &&
+           (weights_.lm_head.mode == WeightQuantMode::FITQ2 || weights_.cfg.is_nano()) &&
            (weights_.rt.tp_world == 2 || weights_.rt.tp_world == 4) &&
            tp_.active() && tp_.rdma_active() &&
            skip_bcast_h && !has_mm && T >= 1024);
@@ -14433,7 +14444,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
             const bool use_cursor_now = (cnt_decoding > 0) && env_prefill_cursor;
             const NanoTuneParams& nt_pf = get_nano_tune(false);
-            const int eff_max_batch = (nt_pf.prefill_max_chunk > 0)
+            const int eff_max_batch = (!tp_.active() && nt_pf.prefill_max_chunk > 0)
                 ? std::min(nt_pf.prefill_max_chunk, weights_.rt.max_batch_tokens)
                 : weights_.rt.max_batch_tokens;
             int chunk_sz = use_cursor_now
@@ -14912,7 +14923,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             return (e && *e) ? std::atoi(e) : -1;
         }();
         auto compute_pca_loc_k = [&](int b_cnt) -> int {
-            if (is_fitq2_tp2_dec) {
+            if (tp_.world() == 2) {
                 const int kloc = (env_fitq2_pca_kloc_raw > 0) ? env_fitq2_pca_kloc_raw : 1024;
                 return (b_cnt <= 2 && env_pca_k >= 4096 && kloc >= 2048) ? 2048 : 1024;
             }
@@ -15129,9 +15140,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const char* e = std::getenv("NC_FLASH_V6_COND_GRAPH");
             return e ? (std::atoi(e) != 0) : true;
         }();
+        const bool is_nano_tp_srv = weights_.cfg.is_nano() && tp_.active();
         const bool can_v6_cond_b1 =
             env_v6_cond_graph && !env_v5_adaptive_spec && !env_pv_telemetry && env_block_verify &&
-            is_flash_tp_srv && (B == 1) && !used_copy_draft[0] && use_stochastic_spec[0] &&
+            (is_flash_tp_srv || is_nano_tp_srv) && (B == 1) && !used_copy_draft[0] && use_stochastic_spec[0] &&
             (used_k[0] >= 1) && can_use_pca && weights_.pca_draft_head.enabled &&
             (weights_.pca_draft_head.rank == 256) && tp4_mtp_graph_enabled_ && tp4_trunk_graph_enabled_ &&
             enable_dist_stoch_verify_ && tp4_graph_dedup_warmed_ && slots_[dec_slots[0]].mtp_hidden_synced &&
@@ -15156,10 +15168,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             v7_multi_max_b = env_v7_fused_multi_b8 ? 8 : 4;
         } else if (is_fitq2_tp2_dec) {
             v7_multi_max_b = 6; // TP2 B=2..6 fused multi unlocked (copy deep K<=6 bounded by R<=32)
+        } else if (is_nano_tp_srv) {
+            v7_multi_max_b = env_v7_fused_multi_b8 ? 8 : 4;
         }
         bool can_v7_fused_multi =
             env_v7_fused_multi && !env_pv_telemetry && env_block_verify &&
-            is_flash_tp_srv && (B >= 2 && B <= v7_multi_max_b) && can_use_pca &&
+            (is_flash_tp_srv || is_nano_tp_srv) && (B >= 2 && B <= v7_multi_max_b) && can_use_pca &&
             weights_.pca_draft_head.enabled && (weights_.pca_draft_head.rank == 256) &&
             tp4_mtp_graph_enabled_ && tp4_trunk_graph_enabled_ &&
             enable_dist_stoch_verify_ && tp4_graph_dedup_warmed_ &&
@@ -15220,7 +15234,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const int r8_max_cap = r8_force_k1 ? 1
                              : ((r8_is_ent_mode && r8_eff_k2 < 0.0f && r8_eff_k3 < 0.0f) ? 1
                                 : ((r8_is_ent_mode && r8_eff_k3 < 0.0f) ? 2 : 3));
-        const bool r8_conf_active = (!is_flash_tp_srv && nt.conf_gate_mode != 0 && can_use_pca &&
+        const bool r8_conf_active = (!is_flash_tp_srv && !tp_.active() && nt.conf_gate_mode != 0 && can_use_pca &&
                                      !any_tool_header_step && max_mtp_k >= 1);
         const bool r8_expand_mode = (nt.conf_gate_mode == 1 || nt.conf_gate_mode == 2 || nt.conf_gate_mode == 4);
         std::vector<int>  r8_kv_cap(B, 0);
