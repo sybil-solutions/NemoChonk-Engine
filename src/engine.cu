@@ -2585,7 +2585,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_finish(
     }();
     const bool use_flat = env_rdma_moe_unpack_flat && (world == 2 || world == 4) &&
                           (T >= env_rdma_moe_unpack_flat_min_t) &&
-                          (moe.routed_up_proj.mode == WeightQuantMode::FITQ2);
+                          (moe.routed_up_proj.mode == WeightQuantMode::FITQ2 || weights_.cfg.is_nano());
 
     launch_rdma_wait_unpack_moe_proj(tp_.rdma_dev(), scratch_.moe_latent_in, scratch_.moe_router_logits,
                                      T, L_local, E_local, stream, use_flat);
@@ -3451,7 +3451,9 @@ void NemoChonkEngine::forward_trunk_range(
         if (use_seq_prefill) {
             // Round 5 Bet 1 (P7A + P7B): Unified Sequence-Parallel Fused RS+Wide+AG + Owner Shortcut Projections!
             auto get_p_split = [&]() -> int {
-                int ps = (env_p2_split_pairs_top > 0) ? env_p2_split_pairs_top : ((T >= 6144) ? 3 : 1);
+                int ps = (env_p2_split_pairs_top > 0)
+                    ? env_p2_split_pairs_top
+                    : (is_nano_tp2_seq ? std::max(1, (p2_num_pairs_tot * 45) / 100) : ((T >= 6144) ? 3 : 1));
                 if (ps >= p2_num_pairs_tot) ps = p2_num_pairs_tot - 1;
                 if (ps < 1) ps = 1;
                 return ps;
@@ -3898,8 +3900,12 @@ void NemoChonkEngine::forward_trunk_range(
                     const char* e = std::getenv("NC_FLASH_V6_PIPE_SHARED");
                     return e ? (std::atoi(e) != 0) : true;
                 }();
+                static const bool env_nano_seq_pipe_gdp = []() {
+                    const char* e = std::getenv("NC_NANO_SEQ_PIPE_GDP");
+                    return e ? (std::atoi(e) != 0) : true;
+                }();
                 const bool pipe_next_gdp =
-                    !is_nano_tp2_seq &&
+                    (!is_nano_tp2_seq || env_nano_seq_pipe_gdp) &&
                     (bi + 1 < end_block) && (weights_.blocks[bi + 1].spec.mixer == MixerType::GDP) &&
                     (p2_num_pairs_tot >= 2);
                 const bool use_pipe_shared = env_v6_pipe_shared && (p2_num_pairs_tot >= 2);
@@ -3910,12 +3916,18 @@ void NemoChonkEngine::forward_trunk_range(
                         return e ? (std::atoi(e) != 0) : true;
                     }();
                     const bool use_stripe_v2 = env_p7a_stripe_v2 && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
-                    const int T0   = use_stripe_v2
-                        ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
-                        : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows);
-                    const int T1   = use_stripe_v2
-                        ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
-                        : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows);
+                    const int n_p_tot = T / seq_pair_rows;
+                    int T0 = is_nano_tp2_seq
+                        ? (std::max(1, (n_p_tot * 28) / 100) * seq_pair_rows)
+                        : (use_stripe_v2
+                            ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                            : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows));
+                    int T1 = is_nano_tp2_seq
+                        ? (std::max(1, (n_p_tot * 38) / 100) * seq_pair_rows)
+                        : (use_stripe_v2
+                            ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                            : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows));
+                    if (T0 + T1 >= T) { T0 = seq_pair_rows; T1 = seq_pair_rows; }
                     const int T01  = T0 + T1;
                     const int T2   = T - T01;
                     const int own0 = T0 / seq_world;
@@ -4487,18 +4499,24 @@ void NemoChonkEngine::forward_trunk_range(
                 const bool pipe_next_smqa =
                     (bi + 1 < end_block) && (weights_.blocks[bi + 1].spec.mixer == MixerType::SPARSE_MQA) &&
                     (p2_num_pairs_tot >= 2);
-                if (pipe_next_smqa && env_v6_pipe_none && T >= 3072) {
+                if (pipe_next_smqa && env_v6_pipe_none && T >= 3 * seq_pair_rows) {
                     static const bool env_p7a_stripe_v2_n = []() {
                         const char* e = std::getenv("NC_P7A_STRIPE_V2");
                         return e ? (std::atoi(e) != 0) : true;
                     }();
                     const bool use_stripe_v2_n = env_p7a_stripe_v2_n && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
-                    const int T0   = use_stripe_v2_n
-                        ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
-                        : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows);
-                    const int T1   = use_stripe_v2_n
-                        ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
-                        : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows);
+                    const int n_p_tot_n = T / seq_pair_rows;
+                    int T0 = is_nano_tp2_seq
+                        ? (std::max(1, (n_p_tot_n * 28) / 100) * seq_pair_rows)
+                        : (use_stripe_v2_n
+                            ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                            : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows));
+                    int T1 = is_nano_tp2_seq
+                        ? (std::max(1, (n_p_tot_n * 38) / 100) * seq_pair_rows)
+                        : (use_stripe_v2_n
+                            ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
+                            : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows));
+                    if (T0 + T1 >= T) { T0 = seq_pair_rows; T1 = seq_pair_rows; }
                     const int T01  = T0 + T1;
                     const int T2   = T - T01;
                     const int own0 = T0 / seq_world;
