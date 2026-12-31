@@ -3553,6 +3553,127 @@ __global__ void moe_prefill_bucket_emit_par_k(
 }
 
 // Round 9 (Opus #4a): Vectorized uint4 (8-bf16) top-10 combine (2 tokens/block, 192 thr, 0 bit_diffs, 94.2% DRAM floor!)
+
+// Wave 2 Win B: Bit-exact fused f32_to_bf16 + routed_norm RMSNorm (decode T<=32, L=768, 0 bit_diffs!)
+// Rounds FP32 -> BF16 before squaring and uses exact 256-thread stride reduction matching rmsnorm_kernel_cutlass<256>!
+__global__ void f32_to_bf16_rmsnorm_256_k(
+    const float* __restrict__ in_f32,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out_normed,
+    int T, int L, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ float s_w[8];
+    const float* x_row = in_f32 + static_cast<int64_t>(t) * L;
+    __nv_bfloat16* o_row = out_normed + static_cast<int64_t>(t) * L;
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
+    float ss = 0.0f;
+    int tid = threadIdx.x;
+    if (L == 768) {
+        v0 = __bfloat162float(__float2bfloat16(x_row[tid]));
+        v1 = __bfloat162float(__float2bfloat16(x_row[tid + 256]));
+        v2 = __bfloat162float(__float2bfloat16(x_row[tid + 512]));
+        ss = v0 * v0 + v1 * v1 + v2 * v2;
+    } else {
+        for (int d = tid; d < L; d += 256) {
+            float v = __bfloat162float(__float2bfloat16(x_row[d]));
+            ss += v * v;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) s_w[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float val = (lane < 8) ? s_w[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) val += __shfl_xor_sync(0xffffffffu, val, off);
+        if (lane == 0) s_w[0] = rsqrtf(val / static_cast<float>(L) + eps);
+    }
+    __syncthreads();
+    float inv_rms = s_w[0];
+    if (L == 768) {
+        o_row[tid]       = __float2bfloat16(v0 * inv_rms * __bfloat162float(weight[tid]));
+        o_row[tid + 256] = __float2bfloat16(v1 * inv_rms * __bfloat162float(weight[tid + 256]));
+        o_row[tid + 512] = __float2bfloat16(v2 * inv_rms * __bfloat162float(weight[tid + 512]));
+    } else {
+        for (int d = tid; d < L; d += 256) {
+            float v = __bfloat162float(__float2bfloat16(x_row[d]));
+            o_row[d] = __float2bfloat16(v * inv_rms * __bfloat162float(weight[d]));
+        }
+    }
+}
+
+// Wave 2 Win B (Prefill): Fused vectorized uint4 top-10 combine + routed_norm RMSNorm (2 tokens/block, 192 thr, L=768)
+// Eliminates 28 launches + ~700 MB/8K chunk DRAM traffic of moe_latent_o!
+__global__ void moe_combine_grouped_vec8_rmsnorm_2x96_k(
+    const __nv_bfloat16* __restrict__ o_grouped,
+    const int32_t* __restrict__ slot_to_pos,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    __nv_bfloat16* __restrict__ out_normed,
+    int T, int L, float eps)
+{
+    int tid = threadIdx.x;
+    int lt = tid / 96;
+    int lc = tid - lt * 96;
+    int t = blockIdx.x * 2 + lt;
+    __shared__ float s_w[2][3];
+    float y[8];
+    float ss = 0.0f;
+    if (t < T) {
+        int col8 = lc * 8;
+        const int32_t* sp = slot_to_pos + t * 10;
+        const float* sw = topk_weights + t * 10;
+        float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int k = 0; k < 10; ++k) {
+            int pos = sp[k];
+            if (pos >= 0) {
+                float w = sw[k];
+                uint4 v = *reinterpret_cast<const uint4*>(o_grouped + static_cast<int64_t>(pos) * L + col8);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 vf = __bfloat1622float2(v2[j]);
+                    s[j * 2 + 0] = fmaf(w, vf.x, s[j * 2 + 0]);
+                    s[j * 2 + 1] = fmaf(w, vf.y, s[j * 2 + 1]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 b2 = __floats2bfloat162_rn(s[j * 2 + 0], s[j * 2 + 1]);
+            float2 bf = __bfloat1622float2(b2);
+            y[j * 2 + 0] = bf.x;
+            y[j * 2 + 1] = bf.y;
+            ss = fmaf(bf.x, bf.x, ss);
+            ss = fmaf(bf.y, bf.y, ss);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    int w_loc = lc >> 5;
+    if ((lc & 31) == 0) s_w[lt][w_loc] = ss;
+    __syncthreads();
+    if (t >= T) return;
+    float total = s_w[lt][0] + s_w[lt][1] + s_w[lt][2];
+    float inv_rms = rsqrtf(total / static_cast<float>(L) + eps);
+    int col8 = lc * 8;
+    uint4 wv = *reinterpret_cast<const uint4*>(norm_weight + col8);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    __nv_bfloat162 o2[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 wf = __bfloat1622float2(w2[j]);
+        o2[j] = __floats2bfloat162_rn(y[j * 2 + 0] * inv_rms * wf.x, y[j * 2 + 1] * inv_rms * wf.y);
+    }
+    *reinterpret_cast<uint4*>(out_normed + static_cast<int64_t>(t) * L + col8) = *reinterpret_cast<uint4*>(o2);
+}
+
 __global__ void moe_combine_grouped_vec8_2x96_k(
     const __nv_bfloat16* __restrict__ o_grouped,
     const int32_t* __restrict__ slot_to_pos,
@@ -6876,7 +6997,9 @@ void dispatch_moe_prefill_v4_impl(
     int cohort_rows_req,
     bool persist_l2,
     cudaStream_t stream,
-    int w2_bn_override = 0)
+    int w2_bn_override = 0,
+    const __nv_bfloat16* routed_norm_w = nullptr,
+    float norm_eps = 1e-5f)
 {
     constexpr int TOP_K = 10;
     const int total_slots = T * TOP_K;
@@ -7288,7 +7411,10 @@ void dispatch_moe_prefill_v4_impl(
         }
     }
 
-    if (fast_glue && L == 768 && TOP_K == 10) {
+    if (routed_norm_w != nullptr && fast_glue && L == 768 && TOP_K == 10) {
+        moe_combine_grouped_vec8_rmsnorm_2x96_k<<<(T + 1) / 2, 192, 0, stream>>>(
+            o_grouped_scratch, g_cbuf.d_slot_to_pos, topk_weights, routed_norm_w, out_latent, T, L, norm_eps);
+    } else if (fast_glue && L == 768 && TOP_K == 10) {
         moe_combine_grouped_vec8_2x96_k<<<(T + 1) / 2, 192, 0, stream>>>(
             o_grouped_scratch, g_cbuf.d_slot_to_pos, topk_weights, out_latent, T, L);
     } else {
@@ -8067,7 +8193,9 @@ void launch_moe_mxfp4_latent(
     int32_t* gather_idx_scratch,
     float* gather_wt_scratch,
     bool skip_f32_to_bf16,
-    bool* out_deferred_og10)
+    bool* out_deferred_og10,
+    const __nv_bfloat16* routed_norm_w,
+    float norm_eps)
 {
     if (out_deferred_og10 != nullptr) *out_deferred_og10 = false;
     if (T <= 0) return;
@@ -8361,9 +8489,14 @@ void launch_moe_mxfp4_latent(
                 experts.hidden_dim, experts.latent_dim);
         }
 
-        int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
-        f32_to_bf16_kernel_cutlass<<<static_cast<int>((out_numel + 255) / 256), 256, 0, stream>>>(
-            out_accum_f32, out_latent, out_numel);
+        if (routed_norm_w != nullptr) {
+            f32_to_bf16_rmsnorm_256_k<<<T, 256, 0, stream>>>(
+                out_accum_f32, routed_norm_w, out_latent, T, experts.latent_dim, norm_eps);
+        } else {
+            int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
+            f32_to_bf16_kernel_cutlass<<<static_cast<int>((out_numel + 255) / 256), 256, 0, stream>>>(
+                out_accum_f32, out_latent, out_numel);
+        }
         return;
     }
 
@@ -8427,7 +8560,8 @@ void launch_moe_mxfp4_latent(
                 x_latent, topk_ids, topk_weights, experts, inter_scratch, out_latent,
                 x_grouped_scratch, o_grouped_scratch, gather_idx_scratch, gather_wt_scratch,
                 T, clamp_scale, env_moe_qmma, env_moe_pair_epi, env_moe_cohort_rows,
-                env_moe_persist_l2 && g_moe_allow_persist_l2, stream, env_moe_w2_bn);
+                env_moe_persist_l2 && g_moe_allow_persist_l2, stream, env_moe_w2_bn,
+                routed_norm_w, norm_eps);
             return;
         }
 
@@ -8554,8 +8688,14 @@ void launch_moe_mxfp4_latent(
                     inter_fp8, inter_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
             }
-            moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
-                o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+            if (routed_norm_w != nullptr && L == 768 && TOP_K == 10) {
+                moe_combine_grouped_vec8_rmsnorm_2x96_k<<<(T + 1) / 2, 192, 0, stream>>>(
+                    o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, routed_norm_w, out_latent, T, L, norm_eps);
+            } else {
+                moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
+                    o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+                if (routed_norm_w != nullptr) launch_rmsnorm(out_latent, routed_norm_w, out_latent, T, L, norm_eps, stream);
+            }
             return;
         }
 
@@ -8642,8 +8782,14 @@ void launch_moe_mxfp4_latent(
             }
 
             // 5. Zero-atomic deterministic FP32 weighted top-10 combine directly into out_latent [T, 768]!
-            moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
-                o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+            if (routed_norm_w != nullptr && L == 768 && TOP_K == 10) {
+                moe_combine_grouped_vec8_rmsnorm_2x96_k<<<(T + 1) / 2, 192, 0, stream>>>(
+                    o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, routed_norm_w, out_latent, T, L, norm_eps);
+            } else {
+                moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
+                    o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+                if (routed_norm_w != nullptr) launch_rmsnorm(out_latent, routed_norm_w, out_latent, T, L, norm_eps, stream);
+            }
             return;
         }
 
@@ -8820,9 +8966,14 @@ void launch_moe_mxfp4_latent(
             out_accum_f32, T, TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim);
     }
 
-    int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
-    int blocks = static_cast<int>((out_numel + 255) / 256);
-    f32_to_bf16_kernel_cutlass<<<blocks, 256, 0, stream>>>(out_accum_f32, out_latent, out_numel);
+    if (routed_norm_w != nullptr) {
+        f32_to_bf16_rmsnorm_256_k<<<T, 256, 0, stream>>>(
+            out_accum_f32, routed_norm_w, out_latent, T, experts.latent_dim, norm_eps);
+    } else {
+        int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
+        int blocks = static_cast<int>((out_numel + 255) / 256);
+        f32_to_bf16_kernel_cutlass<<<blocks, 256, 0, stream>>>(out_accum_f32, out_latent, out_numel);
+    }
 }
 
 int launch_test_fp4_bf16_lut_parity(cudaStream_t stream) {
@@ -9682,6 +9833,72 @@ int launch_test_r8_w1_2x4_parity(cudaStream_t stream) {
     }
     cudaFree(dA); cudaFree(dAS); cudaFree(dW); cudaFree(dWS); cudaFree(dC0); cudaFree(dC1);
     cudaFree(dCS0); cudaFree(dCS1); cudaFree(dM0); cudaFree(dM1); cudaFree(dnt); cudaFree(dgt); cudaFree(dt);
+    return diffs;
+}
+
+
+int launch_test_wave2_moe_fuse_norm(cudaStream_t stream) {
+    constexpr int L = 768, TOP_K = 10;
+    int diffs = 0;
+    uint32_t rng = 0x517B0002u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.002f; };
+
+    std::vector<__nv_bfloat16> hw(L);
+    for (auto& v : hw) v = __float2bfloat16(0.5f + rf() * 100.0f);
+    __nv_bfloat16* dw = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&dw, L * 2));
+    NC_CUDA_CHECK(cudaMemcpy(dw, hw.data(), L * 2, cudaMemcpyHostToDevice));
+
+    // 1. Decode f32_to_bf16 + rmsnorm (exact 0 bit_diffs for T=1,4,16,32!)
+    for (int T : {1, 4, 16, 32}) {
+        std::vector<float> hf(size_t(T) * L);
+        for (auto& v : hf) v = rf();
+        float* df = nullptr;
+        __nv_bfloat16 *dtmp = nullptr, *do0 = nullptr, *do1 = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&df, hf.size() * 4));
+        NC_CUDA_CHECK(cudaMemcpy(df, hf.data(), hf.size() * 4, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMalloc(&dtmp, size_t(T) * L * 2));
+        NC_CUDA_CHECK(cudaMalloc(&do0,  size_t(T) * L * 2));
+        NC_CUDA_CHECK(cudaMalloc(&do1,  size_t(T) * L * 2));
+        int64_t n = int64_t(T) * L;
+        f32_to_bf16_kernel_cutlass<<<int((n + 255) / 256), 256, 0, stream>>>(df, dtmp, n);
+        launch_rmsnorm(dtmp, dw, do0, T, L, 1e-5f, stream);
+        f32_to_bf16_rmsnorm_256_k<<<T, 256, 0, stream>>>(df, dw, do1, T, L, 1e-5f);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<uint16_t> h0(n), h1(n);
+        NC_CUDA_CHECK(cudaMemcpy(h0.data(), do0, n * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(h1.data(), do1, n * 2, cudaMemcpyDeviceToHost));
+        for (int64_t i = 0; i < n; ++i) if (h0[i] != h1[i]) ++diffs;
+        cudaFree(df); cudaFree(dtmp); cudaFree(do0); cudaFree(do1);
+    }
+
+    // 2. Prefill moe_combine_vec8 + rmsnorm (T=129, 256)
+    for (int T : {129, 256}) {
+        int slots = T * TOP_K;
+        std::vector<__nv_bfloat16> hog(size_t(slots) * L);
+        std::vector<int32_t> hsp(slots);
+        std::vector<float> hwt(slots);
+        for (auto& v : hog) v = __float2bfloat16(rf());
+        for (int i = 0; i < slots; ++i) { hsp[i] = i; hwt[i] = 0.05f + std::fabs(rf()); }
+        __nv_bfloat16 *dog, *dtmp, *do0, *do1; int32_t* dsp; float* dwt;
+        NC_CUDA_CHECK(cudaMalloc(&dog, hog.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(dog, hog.data(), hog.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMalloc(&dsp, hsp.size() * 4)); NC_CUDA_CHECK(cudaMemcpy(dsp, hsp.data(), hsp.size() * 4, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMalloc(&dwt, hwt.size() * 4)); NC_CUDA_CHECK(cudaMemcpy(dwt, hwt.data(), hwt.size() * 4, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMalloc(&dtmp, size_t(T) * L * 2));
+        NC_CUDA_CHECK(cudaMalloc(&do0,  size_t(T) * L * 2));
+        NC_CUDA_CHECK(cudaMalloc(&do1,  size_t(T) * L * 2));
+        moe_combine_grouped_vec8_2x96_k<<<(T + 1) / 2, 192, 0, stream>>>(dog, dsp, dwt, dtmp, T, L);
+        launch_rmsnorm(dtmp, dw, do0, T, L, 1e-5f, stream);
+        moe_combine_grouped_vec8_rmsnorm_2x96_k<<<(T + 1) / 2, 192, 0, stream>>>(dog, dsp, dwt, dw, do1, T, L, 1e-5f);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<uint16_t> h0(size_t(T) * L), h1(size_t(T) * L);
+        NC_CUDA_CHECK(cudaMemcpy(h0.data(), do0, h0.size() * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(h1.data(), do1, h1.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h0.size(); ++i) if (std::abs(int(h0[i]) - int(h1[i])) > 1) ++diffs;
+        cudaFree(dog); cudaFree(dsp); cudaFree(dwt); cudaFree(dtmp); cudaFree(do0); cudaFree(do1);
+    }
+    cudaFree(dw);
     return diffs;
 }
 

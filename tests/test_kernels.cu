@@ -15832,6 +15832,17 @@ int main(int argc, char** argv) {
             }
             check_pass("70I: Exact small-vocab TV=0 marginal + copy R=17..20 KV cap", kv_bad == 0, kv_bad, "violations");
         }
+        {
+            std::printf("\n[Suite 71] Wave 2+3: Nano BF16 kcoop, Fused MoE Norm, Fused GDP Decode, MXFP8 BN16 Ring\n");
+            int d71a = launch_test_wave2_bf16_kcoop_nano(stream);
+            check_pass("71A: Nano small-N BF16 kcoop (N=96/132/512, K=3072, M=1..32)", d71a == 0, d71a, "diffs");
+            int d71b = launch_test_wave2_moe_fuse_norm(stream);
+            check_pass("71B: Fused MoE f32_to_bf16+norm (0-bit) & combine_vec8+norm", d71b == 0, d71b, "diffs");
+            int d71c = launch_test_wave3_gdp_decode_fused_nano(stream);
+            check_pass("71C: Fused Nano GDP decode (conv+recur+gated_norm, 0 bit_diffs)", d71c == 0, d71c, "bit_diffs");
+            int d71d = launch_test_wave2_mxfp8_bn16_ring_bench(stream);
+            check_pass("71D: MXFP8 N=3072 BN=16 vs BN=32 ring DRAM benchmark", d71d == 0, d71d, "errs");
+        }
     }
 
     cublasLtDestroy(lt);

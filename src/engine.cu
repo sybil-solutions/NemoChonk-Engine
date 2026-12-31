@@ -2647,6 +2647,61 @@ void NemoChonkEngine::run_routed_moe(
     __nv_bfloat16* out,
     cudaStream_t stream)
 {
+    static const bool env_moe_fuse_norm = []() {
+        const char* e = std::getenv("NC_MOE_FUSE_NORM");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    if (!tp_.active() && env_moe_fuse_norm && moe.routed_up_proj.mode != WeightQuantMode::FITQ2 &&
+        weights_.cfg.moe_latent_dim == 768) {
+        const int D = weights_.cfg.dim;
+        const int L = weights_.cfg.moe_latent_dim;
+        const int E = weights_.cfg.moe_num_experts;
+        const bool ran_dual_p12 =
+            (T <= 32) && (D == 3072) && (L == 768) && (E == 512) &&
+            (moe.routed_down_proj.mode == WeightQuantMode::BF16) &&
+            launch_linear_bf16_p12_dual(
+                shortcut_normed,
+                moe.gate_p12_tiles, moe.gate_p12_meta, moe.gate_weight, scratch_.moe_router_logits, E,
+                moe.routed_down_proj.bf16_p12_tiles, moe.routed_down_proj.bf16_p12_meta,
+                static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data), scratch_.moe_latent_in, L,
+                T, D, stream);
+        if (!ran_dual_p12) {
+            const bool ran_gate_p12 =
+                (T <= 32) && (D == 3072) && (E == 512) &&
+                launch_linear_bf16_p12_f32_out(
+                    shortcut_normed, moe.gate_p12_tiles, moe.gate_p12_meta, moe.gate_weight,
+                    scratch_.moe_router_logits, T, E, D, stream);
+            if (!ran_gate_p12) {
+                LinearWeight gate_w;
+                gate_w.data  = moe.gate_weight;
+                gate_w.scale = nullptr;
+                gate_w.N     = E;
+                gate_w.K     = D;
+                gate_w.mode  = WeightQuantMode::BF16;
+                launch_linear_f32_out(shortcut_normed, gate_w, scratch_.moe_router_logits, T, stream);
+            }
+            launch_linear(lt_handle_, shortcut_normed, moe.routed_down_proj, scratch_.moe_latent_in,
+                          scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+        }
+        launch_sigmoid_bias_topk(
+            scratch_.moe_router_logits, moe.router_biases,
+            scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+            T, E, weights_.cfg.moe_top_k,
+            weights_.cfg.moe_routed_scale, stream,
+            weights_.cfg.moe_router_bias_logit);
+        // Fused epilogue writes directly to scratch_.moe_latent_n (skips moe_latent_o & separate rmsnorm launch!)
+        launch_moe_mxfp4_latent(
+            scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+            moe.experts, scratch_.moe_inter, scratch_.moe_accum_f32, scratch_.moe_latent_n,
+            T, weights_.cfg.clamp_scale, stream,
+            scratch_.w_dequant, scratch_.w_dequant_bytes, scratch_.moe_x_grouped, scratch_.moe_o_grouped,
+            scratch_.moe_gather_idx, scratch_.moe_gather_wt,
+            /*skip_f32_to_bf16=*/false, nullptr,
+            moe.routed_norm, weights_.cfg.norm_eps);
+        launch_linear(lt_handle_, scratch_.moe_latent_n, moe.routed_up_proj, out,
+                      scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+        return;
+    }
     run_routed_moe_pre_ar(moe, shortcut_normed, T, stream);
     // TP-sharded expert hidden_dim: AllReduce compact [T, moe_latent_dim] before routed_norm!
     if (tp_.active()) {
@@ -6311,17 +6366,29 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.w_decay_beta, scratch_.gdp_dec_beta,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
-            launch_gdp_causal_conv1d_silu_lanes_dev(
-                scratch_.gdp_qkv_gate, 18432, blk.gdp.conv_weight,
-                scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
-                scratch_.gdp_qkv_conv, SequenceState::CONV_DIM, main_stream_);
-            launch_gdp_householder3_recurrent_lanes_dev(
-                scratch_.gdp_qkv_conv, scratch_.gdp_dec_beta, blk.gdp.A_log, blk.gdp.dt_bias,
-                scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
-                scratch_.gdp_attn_out, main_stream_);
-            launch_gdp_gated_rmsnorm(
-                scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + 16896, 18432,
-                blk.gdp.o_norm, scratch_.gdp_norm_out, total_rows, 24, 64, cfg.norm_eps, main_stream_);
+            static const bool env_gdp_decode_fuse = []() {
+                const char* e = std::getenv("NC_GDP_DECODE_FUSE");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
+            if (env_gdp_decode_fuse && cfg.gdp_n_v_heads == 24 && cfg.gdp_v_head_dim == 64) {
+                launch_gdp_decode_fused_nano_lanes_dev(
+                    scratch_.gdp_qkv_gate, 18432, blk.gdp.conv_weight, scratch_.gdp_dec_beta,
+                    blk.gdp.A_log, blk.gdp.dt_bias, blk.gdp.o_norm, cfg.norm_eps,
+                    scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
+                    scratch_.gdp_norm_out, main_stream_);
+            } else {
+                launch_gdp_causal_conv1d_silu_lanes_dev(
+                    scratch_.gdp_qkv_gate, 18432, blk.gdp.conv_weight,
+                    scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
+                    scratch_.gdp_qkv_conv, SequenceState::CONV_DIM, main_stream_);
+                launch_gdp_householder3_recurrent_lanes_dev(
+                    scratch_.gdp_qkv_conv, scratch_.gdp_dec_beta, blk.gdp.A_log, blk.gdp.dt_bias,
+                    scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
+                    scratch_.gdp_attn_out, main_stream_);
+                launch_gdp_gated_rmsnorm(
+                    scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + 16896, 18432,
+                    blk.gdp.o_norm, scratch_.gdp_norm_out, total_rows, 24, 64, cfg.norm_eps, main_stream_);
+            }
             launch_linear(lt_handle_, scratch_.gdp_norm_out, blk.gdp.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         } else {

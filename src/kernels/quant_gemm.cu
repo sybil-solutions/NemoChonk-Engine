@@ -856,8 +856,9 @@ static inline void dispatch_bf16_kcoop(
 {
     if (M == 1)      gemv_bf16_kcoop_kernel_cutlass<8, 1,  ACCUM, F32_OUT><<<N, 256, 0, stream>>>(X, W, Y, M, N, K);
     else if (M <= 4) gemv_bf16_kcoop_kernel_cutlass<8, 4,  ACCUM, F32_OUT><<<N, 256, 0, stream>>>(X, W, Y, M, N, K);
-    else if (M <= 8) gemv_bf16_kcoop_kernel_cutlass<8, 8,  ACCUM, F32_OUT><<<N, 256, 0, stream>>>(X, W, Y, M, N, K);
-    else             gemv_bf16_kcoop_kernel_cutlass<4, 16, ACCUM, F32_OUT><<<N, 128, 0, stream>>>(X, W, Y, M, N, K);
+    else if (M <= 8)  gemv_bf16_kcoop_kernel_cutlass<8, 8,  ACCUM, F32_OUT><<<N, 256, 0, stream>>>(X, W, Y, M, N, K);
+    else if (M <= 16) gemv_bf16_kcoop_kernel_cutlass<4, 16, ACCUM, F32_OUT><<<N, 128, 0, stream>>>(X, W, Y, M, N, K);
+    else              gemv_bf16_kcoop_kernel_cutlass<4, 32, ACCUM, F32_OUT><<<N, 128, 0, stream>>>(X, W, Y, M, N, K);
 }
 
 // Round 5 Decode Roofline: Fused Dual K-Cooperative BF16 GEMV (blocks 0..N_gate-1 -> FP32 Y_gate,
@@ -4529,6 +4530,10 @@ void dispatch_mxfp8_tc(
             int g = (W.N + 63) / 64;
             if (use_rebase) gemv_mxfp8_tc_v2_kernel_cutlass<2, 64, true,  ACCUM, F32_OUT><<<g, 256, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
             else            gemv_mxfp8_tc_v2_kernel_cutlass<2, 64, false, ACCUM, F32_OUT><<<g, 256, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
+        } else if (use_bn16) {
+            int g = (W.N + 15) / 16;
+            if (use_rebase) gemv_mxfp8_tc_v2_kernel_cutlass<2, 16, true,  ACCUM, F32_OUT><<<g, 64, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
+            else            gemv_mxfp8_tc_v2_kernel_cutlass<2, 16, false, ACCUM, F32_OUT><<<g, 64, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
         } else {
             int g = (W.N + 31) / 32;
             if (use_rebase) gemv_mxfp8_tc_v2_kernel_cutlass<2, 32, true,  ACCUM, F32_OUT><<<g, 128, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
@@ -4658,10 +4663,16 @@ void launch_linear(
             }
             // Flash R4: K-cooperative multi-warp BF16 GEMV for Flash-422B (K=5632 / L=1536) small-N matrices!
             // Strictly gated on Flash dimensions (Nano-95B uses K=3072 / L=768 -> 100% untouched).
+            static const bool env_nano_bf16_kcoop = []() {
+                const char* e = std::getenv("NC_NANO_BF16_KCOOP");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
             const bool is_flash_bf16_kcoop =
                 (W.K == 5632 && W.N <= 1536 && M <= 16) ||
                 (W.K == 1536 && (W.N == 1408 || W.N == 1024) && M <= 8);
-            if (is_flash_bf16_kcoop) {
+            const bool is_nano_bf16_kcoop =
+                env_nano_bf16_kcoop && (W.K == 3072) && (W.N <= 256) && (M <= 32);
+            if (is_flash_bf16_kcoop || is_nano_bf16_kcoop) {
                 if (accumulate_y) dispatch_bf16_kcoop<true,  false>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K, stream);
                 else              dispatch_bf16_kcoop<false, false>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K, stream);
             } else if (M == 1) {
@@ -4688,8 +4699,14 @@ void launch_linear(
                 (M >= 3 && M <= 4) && W.mx8_rebase_ok &&
                 (W.N == 5632 || W.K == 5632 || W.K == 11264) &&
                 (static_cast<int64_t>(W.N) * static_cast<int64_t>(W.K) <= 50000000LL);
+            static const bool env_nano_m34_tc = []() {
+                const char* e = std::getenv("NC_NANO_M34_TC");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
             const bool can_sb_sc = !accumulate_y && use_mx8_sb() && (W.K == 3072) && ((W.N % 32) == 0) &&
                                    (W.mx8_sb_tiles != nullptr) && (W.mx8_sb_meta != nullptr);
+            const bool is_nano_m34_tc =
+                env_nano_m34_tc && !can_sb_sc && (M >= 2 && M <= 4) && W.mx8_rebase_ok && (W.N == 3072);
             const bool sb_ln = use_mx8_sb_ln();
             if (M == 1) {
                 if (can_sb_sc) {
@@ -4697,7 +4714,7 @@ void launch_linear(
                     else       gemv_mxfp8_sb_soa_kernel_cutlass<1, false, false, 2><<<W.N / 32, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N);
                 } else if (accumulate_y) gemv_mxfp8_kernel_cutlass<1, true, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
                 else                     gemv_mxfp8_kernel_cutlass<1, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
-            } else if (M <= 4 && !is_flash_m34_tc) {
+            } else if (M <= 4 && !is_flash_m34_tc && !is_nano_m34_tc) {
                 if (can_sb_sc && sb_ln && use_mx8_sb_m24_tc() && W.mx8_rebase_ok && env_mxfp8_rebase()) {
                     if (use_mx8_sb_sc4() && use_mx8_sb_exc4()) {
                         gemv_mxfp8_tc_v2_sb_ln_k<1, false, 4, 5, false, true, true><<<W.N / 32, 128, 0, stream>>>(
@@ -5943,6 +5960,149 @@ int launch_test_r9_sb_exc4_parity(cudaStream_t stream) {
     cudaFree(W.data); cudaFree(W.scale); cudaFree(W.mx8_sb_tiles); cudaFree(W.mx8_sb_meta);
     cudaFree(dx); cudaFree(dy0); cudaFree(dy1); cudaFree(df0); cudaFree(df1);
     return diffs;
+}
+
+
+int launch_test_wave2_bf16_kcoop_nano(cudaStream_t stream) {
+    int bad = 0;
+    uint32_t rng = 0xB16C0001u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.001f; };
+    constexpr int K = 3072;
+    std::vector<__nv_bfloat16> hx(size_t(32) * K);
+    for (auto& v : hx) v = __float2bfloat16(rf());
+    __nv_bfloat16* dx = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&dx, hx.size() * 2));
+    NC_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+
+    for (int N : {96, 132, 512}) {
+        std::vector<__nv_bfloat16> hw(size_t(N) * K);
+        for (auto& v : hw) v = __float2bfloat16(rf());
+        __nv_bfloat16 *dw = nullptr, *dy0 = nullptr, *dy1 = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&dw, hw.size() * 2));
+        NC_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMalloc(&dy0, size_t(32) * N * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dy1, size_t(32) * N * 2));
+
+        for (int M : {1, 2, 4, 8, 16, 24, 32}) {
+            int warps = (N <= 192) ? 1 : 2;
+            int grid = (N + warps - 1) / warps;
+            if (M == 1)      gemv_bf16_kernel_cutlass<1, false, false><<<grid, warps * 32, 0, stream>>>(dx, dw, dy0, M, N, K);
+            else if (M <= 4) gemv_bf16_kernel_cutlass<4, false, false><<<grid, warps * 32, 0, stream>>>(dx, dw, dy0, M, N, K);
+            else             dispatch_bf16_tc<false, false>(dx, dw, dy0, M, N, K, stream);
+            dispatch_bf16_kcoop<false, false>(dx, dw, dy1, M, N, K, stream);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<uint16_t> h0(size_t(M) * N), h1(size_t(M) * N);
+            NC_CUDA_CHECK(cudaMemcpy(h0.data(), dy0, h0.size() * 2, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(h1.data(), dy1, h1.size() * 2, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < h0.size(); ++i) {
+                float f0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h0[i]));
+                float f1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h1[i]));
+                if (std::fabs(f0 - f1) > 1e-2f + 1e-2f * std::fabs(f0)) ++bad;
+            }
+        }
+
+        // DRAM-bound ring benchmark (64 copies > 36 MiB > 24 MiB L2)
+        constexpr int RING = 64;
+        __nv_bfloat16* dw_ring = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&dw_ring, size_t(RING) * N * K * 2));
+        for (int r = 0; r < RING; ++r)
+            NC_CUDA_CHECK(cudaMemcpy(dw_ring + size_t(r) * N * K, dw, size_t(N) * K * 2, cudaMemcpyDeviceToDevice));
+        cudaEvent_t e0, e1;
+        NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
+        for (int M : {2, 3, 4, 16}) {
+            auto run_old = [&](int r) {
+                const __nv_bfloat16* wr = dw_ring + size_t(r) * N * K;
+                if (M <= 4) {
+                    int warps = (N <= 192) ? 1 : 2;
+                    gemv_bf16_kernel_cutlass<4, false, false><<<(N + warps - 1) / warps, warps * 32, 0, stream>>>(dx, wr, dy0, M, N, K);
+                } else {
+                    dispatch_bf16_tc<false, false>(dx, wr, dy0, M, N, K, stream);
+                }
+            };
+            auto run_new = [&](int r) {
+                const __nv_bfloat16* wr = dw_ring + size_t(r) * N * K;
+                dispatch_bf16_kcoop<false, false>(dx, wr, dy1, M, N, K, stream);
+            };
+            for (int r = 0; r < RING; ++r) run_old(r);
+            NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int r = 0; r < RING; ++r) run_old(r);
+            NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+            NC_CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms_old = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms_old, e0, e1));
+
+            for (int r = 0; r < RING; ++r) run_new(r);
+            NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int r = 0; r < RING; ++r) run_new(r);
+            NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+            NC_CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms_new = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms_new, e0, e1));
+            std::printf("    [71A BF16 kcoop N=%3d K=3072 M=%2d] old=%5.1f us  kcoop=%5.1f us  (%.2fx)\n",
+                        N, M, ms_old / RING * 1000.0f, ms_new / RING * 1000.0f, ms_old / std::max(ms_new, 1e-4f));
+        }
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dw_ring); cudaFree(dw); cudaFree(dy0); cudaFree(dy1);
+    }
+    cudaFree(dx);
+    return bad;
+}
+
+int launch_test_wave2_mxfp8_bn16_ring_bench(cudaStream_t stream) {
+    // Pure 8-matrix ring DRAM benchmark (> 48-300 MiB > 24 MiB L2, ZERO cudaMemset noise!)
+    constexpr int N = 3072;
+    cudaEvent_t e0, e1;
+    NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
+    __nv_bfloat16 *dx = nullptr, *dy = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&dx, size_t(32) * 12288 * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dy, size_t(32) * N * 2));
+    NC_CUDA_CHECK(cudaMemsetAsync(dx, 0x3C, size_t(32) * 12288 * 2, stream));
+
+    for (int K : {1536, 4096, 6144, 12288}) {
+        int ring = (K <= 1536) ? 16 : ((K <= 4096) ? 8 : 4);
+        int NB = K / 32;
+        uint8_t *dw = nullptr, *ds = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&dw, size_t(ring) * N * K));
+        NC_CUDA_CHECK(cudaMalloc(&ds, size_t(ring) * N * NB));
+        NC_CUDA_CHECK(cudaMemsetAsync(dw, 0x44, size_t(ring) * N * K, stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(ds, 125, size_t(ring) * N * NB, stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        for (int M : {4, 16, 28}) {
+            auto run = [&](int mode) {
+                auto exec = [&](int r) {
+                    const uint8_t* w = dw + size_t(r) * N * K;
+                    const uint8_t* s = ds + size_t(r) * N * NB;
+                    if (mode == 0) { // scalar M=4 or TC BN=32
+                        if (M <= 4) gemv_mxfp8_kernel_cutlass<4, false, false><<<N / 4, 128, 0, stream>>>(dx, w, s, dy, M, N, K);
+                        else if (M <= 16) gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false><<<N / 32, 128, 0, stream>>>(dx, w, s, dy, M, N, K);
+                        else              gemv_mxfp8_tc_v2_kernel_cutlass<2, 32, true, false, false><<<N / 32, 128, 0, stream>>>(dx, w, s, dy, M, N, K);
+                    } else if (mode == 1) { // TC BN=32 (incl M=4)
+                        if (M <= 16) gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false><<<N / 32, 128, 0, stream>>>(dx, w, s, dy, M, N, K);
+                        else         gemv_mxfp8_tc_v2_kernel_cutlass<2, 32, true, false, false><<<N / 32, 128, 0, stream>>>(dx, w, s, dy, M, N, K);
+                    } else { // TC BN=16 (192 CTAs = 4 CTAs/SM!)
+                        if (M <= 16) gemv_mxfp8_tc_v2_kernel_cutlass<1, 16, true, false, false><<<N / 16, 64, 0, stream>>>(dx, w, s, dy, M, N, K);
+                        else         gemv_mxfp8_tc_v2_kernel_cutlass<2, 16, true, false, false><<<N / 16, 64, 0, stream>>>(dx, w, s, dy, M, N, K);
+                    }
+                };
+                for (int r = 0; r < ring; ++r) exec(r);
+                NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+                for (int it = 0; it < 3; ++it)
+                    for (int r = 0; r < ring; ++r) exec(r);
+                NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+                NC_CUDA_CHECK(cudaEventSynchronize(e1));
+                float ms = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+                return ms / (3.0f * ring) * 1000.0f;
+            };
+            float u0 = run(0), u1 = run(1), u2 = run(2);
+            double gb = double(N) * K * 1.03125 / 1e9;
+            std::printf("    [71D Ring K=%5d N=3072 M=%2d] cur=%5.1f us (%.0f GB/s) | tc32=%5.1f us (%.0f) | tc16=%5.1f us (%.0f GB/s, %.2fx)\n",
+                        K, M, u0, gb / (u0 * 1e-6), u1, gb / (u1 * 1e-6), u2, gb / (u2 * 1e-6), u0 / std::max(u2, 0.1f));
+        }
+        cudaFree(dw); cudaFree(ds);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dx); cudaFree(dy);
+    return 0;
 }
 
 } // namespace nc

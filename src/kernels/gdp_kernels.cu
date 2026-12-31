@@ -4586,6 +4586,265 @@ __global__ void gdp_householder3_recurrent_lanes_dev_kernel_cutlass(
     gdp_householder3_recurrent_lanes_impl(qkv_conv, decay_beta, A_log, dt_bias, *d_batch, gdp_idx, out);
 }
 
+
+// Wave 3 Win C: Bit-exact Fused Nano GDP Decode (conv1d_silu + householder3_recurrent + gated_rmsnorm)
+// Eliminates 64 CUDA graph launches/step + ALL gdp_qkv_conv and gdp_attn_out global memory traffic across 32 GDP layers!
+// Grid: dim3(24, 1, num_lanes), Block: 512 threads (16 warps x 4 V-rows/warp = 64 V-rows in 1 CTA, 0 stack frame!).
+// Exact 0 bit_diffs vs unfused conv1d + householder3 + gated_rmsnorm on norm_out, conv_ring, ssm_anchor, and ssm_replay!
+__global__ __launch_bounds__(512, 2) void gdp_decode_fused_nano_lanes_dev_k(
+    const __nv_bfloat16* __restrict__ qkv_gate,
+    int qkv_gate_stride,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ decay_beta,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    const __nv_bfloat16* __restrict__ o_norm,
+    float norm_eps,
+    const GdpRingLaneBatch* __restrict__ d_batch,
+    int gdp_idx,
+    __nv_bfloat16* __restrict__ norm_out)
+{
+    constexpr int N_HEADS = 24, K_DIM = 128, V_DIM = 64, H_STEPS = 3;
+    constexpr int Q_OFF = 0, K_OFF = N_HEADS * K_DIM, V_OFF = N_HEADS * (K_DIM + H_STEPS * K_DIM);
+    constexpr int CONV_DIM = N_HEADS * (K_DIM + H_STEPS * K_DIM + H_STEPS * V_DIM); // 16896
+    constexpr int DB_DIM = N_HEADS * (1 + H_STEPS); // 96
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    constexpr float L2_EPS  = 1e-6f;
+
+    const int l = blockIdx.z;
+    if (l >= d_batch->num_lanes) return;
+    const int head = blockIdx.x;
+    if (head >= N_HEADS) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_layers = d_batch->n_gdp_layers;
+    const float d_lb   = d_batch->decay_lower_bound;
+
+    const int row0  = d_batch->row0[l];
+    const int T     = d_batch->rows[l];
+    const int cbuf  = d_batch->committed_buf[l];
+    const int wr    = d_batch->write_ring[l];
+    const int p_tau = d_batch->pending_tau[l];
+    const int rb    = d_batch->read_bank[l];
+    __nv_bfloat16* conv_ring = d_batch->conv_ring[l];
+    float* anchor = d_batch->ssm_anchor[l];
+    float* replay = d_batch->ssm_replay[l];
+
+    // SMEM: s_conv[704] (1408B) + s_cs[704*3] (4224B) + s_out[64] (128B) = 5.76 KB (allows >=4 CTAs/SM!)
+    __shared__ __nv_bfloat16 s_conv[704];
+    __shared__ __nv_bfloat16 s_cs[704 * 3];
+    __shared__ __nv_bfloat16 s_out[64];
+
+    const size_t conv_layer_elems = static_cast<size_t>(CONV_DIM) * SequenceState::CONV_HIST;
+    const size_t slab_stride      = static_cast<size_t>(n_layers) * conv_layer_elems;
+    const size_t conv_layer_base  = static_cast<size_t>(gdp_idx) * conv_layer_elems;
+
+    auto map_ch = [&](int lch) -> int {
+        if (lch < 128) return Q_OFF + head * K_DIM + lch;
+        if (lch < 512) return K_OFF + head * (H_STEPS * K_DIM) + (lch - 128);
+        return V_OFF + head * (H_STEPS * V_DIM) + (lch - 512);
+    };
+
+    // Load initial 3-tap conv history into SMEM (512 threads cover 704 channels in <= 2 iters)
+    for (int lch = tid; lch < 704; lch += 512) {
+        int c = map_ch(lch);
+        const __nv_bfloat16* st_in = conv_ring + static_cast<size_t>(cbuf) * slab_stride + conv_layer_base + static_cast<size_t>(c) * 3;
+        s_cs[lch * 3 + 0] = st_in[0];
+        s_cs[lch * 3 + 1] = st_in[1];
+        s_cs[lch * 3 + 2] = st_in[2];
+    }
+
+    // Load 4 V-rows x 4 K-elems of SSM state per thread (only 16 floats/thread!)
+    const size_t g_pad        = (static_cast<size_t>(N_HEADS) + 3ULL) & ~3ULL;
+    const size_t replay_layer = g_pad + static_cast<size_t>(N_HEADS) * (3ULL * K_DIM + 3ULL * V_DIM);
+    const size_t replay_bank  = static_cast<size_t>(SequenceState::GDP_SPEC_MAX) * static_cast<size_t>(n_layers) * replay_layer;
+    const size_t dv_off       = g_pad + static_cast<size_t>(N_HEADS) * 3ULL * K_DIM;
+    const size_t ssm_layer_el = static_cast<size_t>(N_HEADS) * V_DIM * K_DIM;
+    const size_t layer_base   = static_cast<size_t>(gdp_idx) * ssm_layer_el;
+    const int v_base = warp * 4;
+    const int k_base = lane * 4;
+
+    float4 st[4];
+    #pragma unroll
+    for (int vi = 0; vi < 4; ++vi) {
+        size_t off = layer_base + static_cast<size_t>((head * V_DIM + v_base + vi) * K_DIM + k_base);
+        st[vi] = *reinterpret_cast<const float4*>(anchor + off);
+    }
+
+    // Step A: Deferred exact FP32 rank-one replay of pending_tau accepted spec rows
+    if (p_tau > 0 && replay != nullptr) {
+        const float* rbank = replay + static_cast<size_t>(rb) * replay_bank;
+        for (int p = 0; p < p_tau; ++p) {
+            const float* rec = rbank + (static_cast<size_t>(p) * static_cast<size_t>(n_layers) + gdp_idx) * replay_layer;
+            float g_exp = rec[head];
+            #pragma unroll
+            for (int vi = 0; vi < 4; ++vi) {
+                st[vi].x *= g_exp; st[vi].y *= g_exp; st[vi].z *= g_exp; st[vi].w *= g_exp;
+            }
+            #pragma unroll
+            for (int r = 0; r < H_STEPS; ++r) {
+                float4 kv = *reinterpret_cast<const float4*>(rec + g_pad + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base);
+                const float* dvp = rec + dv_off + static_cast<size_t>(head * H_STEPS + r) * V_DIM + v_base;
+                #pragma unroll
+                for (int vi = 0; vi < 4; ++vi) {
+                    float dv = dvp[vi];
+                    st[vi].x = fmaf(dv, kv.x, st[vi].x);
+                    st[vi].y = fmaf(dv, kv.y, st[vi].y);
+                    st[vi].z = fmaf(dv, kv.z, st[vi].z);
+                    st[vi].w = fmaf(dv, kv.w, st[vi].w);
+                }
+            }
+        }
+    }
+
+    const float a_neg_exp = -expf(__bfloat162float(A_log[head]));
+    const float dt_b      = __bfloat162float(dt_bias[head]);
+    float* wbank = (wr && replay != nullptr) ? (replay + static_cast<size_t>(rb ^ 1) * replay_bank) : nullptr;
+
+    // Step B: Token loop (conv1d -> householder3 -> gated_rmsnorm, all in-register/SMEM!)
+    for (int t = 0; t < T; ++t) {
+        const int r_abs = row0 + t;
+        const __nv_bfloat16* row_in = qkv_gate + static_cast<int64_t>(r_abs) * qkv_gate_stride;
+
+        // 1. Conv1d + SiLU into s_conv[704] + conv_ring update (using uint2 vectorized conv_w read!)
+        for (int lch = tid; lch < 704; lch += 512) {
+            int c = map_ch(lch);
+            uint2 cw_raw = *reinterpret_cast<const uint2*>(conv_w + static_cast<int64_t>(c) * 4);
+            float2 cw01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cw_raw.x));
+            float2 cw23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cw_raw.y));
+            float h0 = __bfloat162float(s_cs[lch * 3 + 0]);
+            float h1 = __bfloat162float(s_cs[lch * 3 + 1]);
+            float h2 = __bfloat162float(s_cs[lch * 3 + 2]);
+            __nv_bfloat16 x_bf = row_in[c];
+            float x = __bfloat162float(x_bf);
+            float y = fmaf(h0, cw01.x, fmaf(h1, cw01.y, fmaf(h2, cw23.x, x * cw23.y)));
+            s_conv[lch] = __float2bfloat16(siluf_fast(y));
+            __nv_bfloat16 n0 = s_cs[lch * 3 + 1];
+            __nv_bfloat16 n1 = s_cs[lch * 3 + 2];
+            s_cs[lch * 3 + 0] = n0;
+            s_cs[lch * 3 + 1] = n1;
+            s_cs[lch * 3 + 2] = x_bf;
+            if (wr) {
+                int dst_buf = (cbuf + 1 + t) % SequenceState::GDP_RING_SLOTS;
+                __nv_bfloat16* st_out = conv_ring + static_cast<size_t>(dst_buf) * slab_stride + conv_layer_base + static_cast<size_t>(c) * 3;
+                st_out[0] = n0;
+                st_out[1] = n1;
+                st_out[2] = x_bf;
+            }
+        }
+        __syncthreads();
+
+        // 2. Householder-3 recurrence (exact arithmetic matching gdp_householder3_recurrent_lanes_impl)
+        const __nv_bfloat16* tok_db = decay_beta + static_cast<int64_t>(r_abs) * DB_DIM;
+        float decay_raw = __bfloat162float(tok_db[head]) + dt_b;
+        float sp = (decay_raw <= 20.0f) ? log1pf(expf(decay_raw)) : decay_raw;
+        float g_log = a_neg_exp * sp;
+        if (d_lb > -1e8f) g_log = fmaxf(g_log, d_lb);
+        float g_exp = expf(g_log);
+
+        #pragma unroll
+        for (int vi = 0; vi < 4; ++vi) {
+            st[vi].x *= g_exp; st[vi].y *= g_exp; st[vi].z *= g_exp; st[vi].w *= g_exp;
+        }
+
+        float* wrec = (wbank != nullptr && t >= 1)
+            ? (wbank + (static_cast<size_t>(t - 1) * static_cast<size_t>(n_layers) + gdp_idx) * replay_layer)
+            : nullptr;
+        if (wrec != nullptr && warp == 0 && lane == 0) wrec[head] = g_exp;
+
+        #pragma unroll
+        for (int r = 0; r < H_STEPS; ++r) {
+            const uint2 kv_raw = *reinterpret_cast<const uint2*>(&s_conv[128 + r * K_DIM + k_base]);
+            float2 kf01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv_raw.x));
+            float2 kf23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv_raw.y));
+            float k0 = kf01.x, k1 = kf01.y, k2 = kf23.x, k3 = kf23.y;
+            float k_ss = warp_reduce_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+            float k_inv = rsqrtf(k_ss + L2_EPS);
+            k0 *= k_inv; k1 *= k_inv; k2 *= k_inv; k3 *= k_inv;
+
+            float beta_r = sigmoidf_fast(__bfloat162float(tok_db[N_HEADS + head * H_STEPS + r]));
+            const __nv_bfloat16* vp = &s_conv[512 + r * V_DIM + v_base];
+            float d_out[4];
+            #pragma unroll
+            for (int vi = 0; vi < 4; ++vi) {
+                float tv = __bfloat162float(vp[vi]);
+                float pred = warp_reduce_sum(fmaf(st[vi].x, k0, fmaf(st[vi].y, k1, fmaf(st[vi].z, k2, st[vi].w * k3))));
+                float dv = beta_r * (tv - pred);
+                d_out[vi] = dv;
+                st[vi].x = fmaf(dv, k0, st[vi].x);
+                st[vi].y = fmaf(dv, k1, st[vi].y);
+                st[vi].z = fmaf(dv, k2, st[vi].z);
+                st[vi].w = fmaf(dv, k3, st[vi].w);
+            }
+            if (wrec != nullptr) {
+                if (warp == 0) {
+                    *reinterpret_cast<float4*>(wrec + g_pad + static_cast<size_t>(head * H_STEPS + r) * K_DIM + k_base) =
+                        make_float4(k0, k1, k2, k3);
+                }
+                if (lane == 0) {
+                    float* dv_dst = wrec + dv_off + static_cast<size_t>(head * H_STEPS + r) * V_DIM + v_base;
+                    #pragma unroll
+                    for (int vi = 0; vi < 4; ++vi) dv_dst[vi] = d_out[vi];
+                }
+            }
+        }
+
+        const uint2 qv_raw = *reinterpret_cast<const uint2*>(&s_conv[k_base]);
+        float2 qf01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv_raw.x));
+        float2 qf23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qv_raw.y));
+        float q0 = qf01.x, q1 = qf01.y, q2 = qf23.x, q3 = qf23.y;
+        float q_ss = warp_reduce_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+        float q_inv = rsqrtf(q_ss + L2_EPS) * Q_SCALE;
+        q0 *= q_inv; q1 *= q_inv; q2 *= q_inv; q3 *= q_inv;
+
+        #pragma unroll
+        for (int vi = 0; vi < 4; ++vi) {
+            float o = warp_reduce_sum(fmaf(st[vi].x, q0, fmaf(st[vi].y, q1, fmaf(st[vi].z, q2, st[vi].w * q3))));
+            if (lane == 0) s_out[v_base + vi] = __float2bfloat16(o);
+        }
+        __syncthreads();
+
+        // 3. Fused Gated RMSNorm (warp 0 computes exact 64-elem per-head gated RMSNorm matching gdp_gated_rmsnorm_kernel!)
+        if (warp == 0) {
+            const __nv_bfloat16* g_ptr = row_in + CONV_DIM + head * V_DIM;
+            const __nv_bfloat16* w_ptr = o_norm + head * V_DIM;
+            __nv_bfloat16* o_ptr = norm_out + static_cast<int64_t>(r_abs) * (N_HEADS * V_DIM) + head * V_DIM;
+            float z0 = __bfloat162float(s_out[lane])      * siluf_fast(__bfloat162float(g_ptr[lane]));
+            float z1 = __bfloat162float(s_out[lane + 32]) * siluf_fast(__bfloat162float(g_ptr[lane + 32]));
+            float ss = warp_reduce_sum(z0 * z0 + z1 * z1);
+            float inv_rms = rsqrtf(ss / static_cast<float>(V_DIM) + norm_eps);
+            o_ptr[lane]      = __float2bfloat16(z0 * inv_rms * __bfloat162float(w_ptr[lane]));
+            o_ptr[lane + 32] = __float2bfloat16(z1 * inv_rms * __bfloat162float(w_ptr[lane + 32]));
+        }
+
+        // Anchor-write SSM once immediately after row t=0 (proven always committed!)
+        if (wr && t == 0) {
+            #pragma unroll
+            for (int vi = 0; vi < 4; ++vi) {
+                size_t off = layer_base + static_cast<size_t>((head * V_DIM + v_base + vi) * K_DIM + k_base);
+                *reinterpret_cast<float4*>(anchor + off) = st[vi];
+            }
+        }
+        if (t + 1 < T) __syncthreads();
+    }
+
+    if (!wr) {
+        for (int lch = tid; lch < 704; lch += 512) {
+            int c = map_ch(lch);
+            __nv_bfloat16* st_in = conv_ring + static_cast<size_t>(cbuf) * slab_stride + conv_layer_base + static_cast<size_t>(c) * 3;
+            st_in[0] = s_cs[lch * 3 + 0];
+            st_in[1] = s_cs[lch * 3 + 1];
+            st_in[2] = s_cs[lch * 3 + 2];
+        }
+        #pragma unroll
+        for (int vi = 0; vi < 4; ++vi) {
+            size_t off = layer_base + static_cast<size_t>((head * V_DIM + v_base + vi) * K_DIM + k_base);
+            *reinterpret_cast<float4*>(anchor + off) = st[vi];
+        }
+    }
+}
 } // namespace
 
 void launch_gdp_causal_conv1d_silu_lanes(
@@ -5019,6 +5278,179 @@ int launch_test_r10_gdp_trim_tri_parity(cudaStream_t stream) {
     cudaFree(dW0); cudaFree(dW1); cudaFree(dK0); cudaFree(dK1); cudaFree(dU0); cudaFree(dU1);
     cudaFree(dQ0); cudaFree(dQ1); cudaFree(dM0); cudaFree(dM1); cudaFree(dg0); cudaFree(dg1);
     cudaFree(dS0); cudaFree(dS1);
+    return diffs;
+}
+
+
+void launch_gdp_decode_fused_nano_lanes_dev(
+    const __nv_bfloat16* qkv_gate,
+    int qkv_gate_stride,
+    const __nv_bfloat16* conv_w,
+    const __nv_bfloat16* decay_beta,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    const __nv_bfloat16* o_norm,
+    float norm_eps,
+    const GdpRingLaneBatch* d_batch,
+    int num_lanes,
+    int gdp_idx,
+    __nv_bfloat16* norm_out,
+    cudaStream_t stream)
+{
+    if (num_lanes <= 0) return;
+    dim3 grid(24, 1, num_lanes);
+    gdp_decode_fused_nano_lanes_dev_k<<<grid, 512, 0, stream>>>(
+        qkv_gate, qkv_gate_stride, conv_w, decay_beta, A_log, dt_bias, o_norm, norm_eps,
+        d_batch, gdp_idx, norm_out);
+}
+
+int launch_test_wave3_gdp_decode_fused_nano(cudaStream_t stream) {
+    constexpr int H = 24, K = 128, V = 64, HS = 3, NL = 2;
+    constexpr int CONV_DIM = H * (K + HS * K + HS * V); // 16896
+    constexpr int QKVG_DIM = CONV_DIM + H * V;           // 18432
+    constexpr int DB_DIM = H * (1 + HS);                 // 96
+    constexpr int MAX_R = 32;
+    int diffs = 0;
+    uint32_t rng = 0x6D0F0003u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&](float sc) { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.001f * sc; };
+
+    std::vector<__nv_bfloat16> hq(size_t(MAX_R) * QKVG_DIM), hdb(size_t(MAX_R) * DB_DIM);
+    std::vector<__nv_bfloat16> hcw(size_t(CONV_DIM) * 4), hA(H), hdt(H), hon(H * V);
+    for (auto& x : hq)  x = __float2bfloat16(rf(0.5f));
+    for (auto& x : hdb) x = __float2bfloat16(rf(1.0f));
+    for (auto& x : hcw) x = __float2bfloat16(rf(0.3f));
+    for (int h = 0; h < H; ++h) { hA[h] = __float2bfloat16(-1.5f + 0.05f * h); hdt[h] = __float2bfloat16(-2.0f + 0.05f * h); }
+    for (auto& x : hon) x = __float2bfloat16(0.5f + rf(0.2f));
+
+    __nv_bfloat16 *dq, *ddb, *dcw, *dA, *ddt, *don, *dqconv, *dattn, *dno0, *dno1;
+    NC_CUDA_CHECK(cudaMalloc(&dq, hq.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&ddb, hdb.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(ddb, hdb.data(), hdb.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dcw, hcw.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(dcw, hcw.data(), hcw.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dA, hA.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(dA, hA.data(), hA.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&ddt, hdt.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(ddt, hdt.data(), hdt.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&don, hon.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(don, hon.data(), hon.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dqconv, size_t(MAX_R) * CONV_DIM * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dattn,  size_t(MAX_R) * H * V * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dno0,   size_t(MAX_R) * H * V * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dno1,   size_t(MAX_R) * H * V * 2));
+
+    const size_t conv_ring_el = size_t(SequenceState::GDP_RING_SLOTS) * NL * CONV_DIM * 3;
+    const size_t ssm_el = size_t(NL) * H * V * K;
+    const size_t g_pad = 24;
+    const size_t replay_layer = g_pad + size_t(H) * (3 * K + 3 * V);
+    const size_t replay_el = 2ULL * SequenceState::GDP_SPEC_MAX * NL * replay_layer;
+
+    std::vector<__nv_bfloat16> hcr(conv_ring_el);
+    std::vector<float> hssm(ssm_el), hrep(replay_el);
+    for (auto& x : hcr)  x = __float2bfloat16(rf(0.3f));
+    for (auto& x : hssm) x = rf(0.2f);
+    for (auto& x : hrep) x = rf(0.1f);
+
+    constexpr int MAX_L = 16;
+    __nv_bfloat16 *dcr0[MAX_L], *dcr1[MAX_L];
+    float *dssm0[MAX_L], *dssm1[MAX_L], *drep0[MAX_L], *drep1[MAX_L];
+    for (int l = 0; l < MAX_L; ++l) {
+        NC_CUDA_CHECK(cudaMalloc(&dcr0[l], conv_ring_el * 2)); NC_CUDA_CHECK(cudaMalloc(&dcr1[l], conv_ring_el * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dssm0[l], ssm_el * 4));      NC_CUDA_CHECK(cudaMalloc(&dssm1[l], ssm_el * 4));
+        NC_CUDA_CHECK(cudaMalloc(&drep0[l], replay_el * 4));   NC_CUDA_CHECK(cudaMalloc(&drep1[l], replay_el * 4));
+    }
+    GdpRingLaneBatch *db0, *db1;
+    NC_CUDA_CHECK(cudaMalloc(&db0, sizeof(GdpRingLaneBatch)));
+    NC_CUDA_CHECK(cudaMalloc(&db1, sizeof(GdpRingLaneBatch)));
+
+    // Test both wr=1 (with pending_tau=2 replay!) and wr=0 across B=1(R=4), B=8(R=16), B=16(R=32)
+    cudaEvent_t e0, e1;
+    NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
+    for (int tc = 0; tc < 4; ++tc) {
+        int B = (tc == 0) ? 1 : ((tc == 1) ? 4 : ((tc == 2) ? 8 : 16));
+        int rpl = (tc == 0) ? 4 : ((tc == 1) ? 3 : 2);
+        int wr = (tc == 1) ? 0 : 1;
+        int ptau = (tc == 0 || tc == 2) ? 2 : 0;
+        int totR = B * rpl;
+        GdpRingLaneBatch hb0{}, hb1{};
+        hb0.num_lanes = hb1.num_lanes = B;
+        hb0.n_gdp_heads = hb1.n_gdp_heads = H;
+        hb0.n_gdp_layers = hb1.n_gdp_layers = NL;
+        hb0.conv_dim = hb1.conv_dim = CONV_DIM;
+        hb0.decay_lower_bound = hb1.decay_lower_bound = -1e9f;
+        for (int l = 0; l < B; ++l) {
+            NC_CUDA_CHECK(cudaMemcpy(dcr0[l], hcr.data(), conv_ring_el * 2, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(dcr1[l], hcr.data(), conv_ring_el * 2, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(dssm0[l], hssm.data(), ssm_el * 4, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(dssm1[l], hssm.data(), ssm_el * 4, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(drep0[l], hrep.data(), replay_el * 4, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(drep1[l], hrep.data(), replay_el * 4, cudaMemcpyHostToDevice));
+            hb0.row0[l] = hb1.row0[l] = l * rpl;
+            hb0.rows[l] = hb1.rows[l] = rpl;
+            hb0.committed_buf[l] = hb1.committed_buf[l] = (l % 4);
+            hb0.write_ring[l] = hb1.write_ring[l] = wr;
+            hb0.pending_tau[l] = hb1.pending_tau[l] = ptau;
+            hb0.read_bank[l] = hb1.read_bank[l] = (l & 1);
+            hb0.conv_ring[l] = dcr0[l];  hb1.conv_ring[l] = dcr1[l];
+            hb0.ssm_anchor[l] = dssm0[l]; hb1.ssm_anchor[l] = dssm1[l];
+            hb0.ssm_replay[l] = drep0[l]; hb1.ssm_replay[l] = drep1[l];
+        }
+        NC_CUDA_CHECK(cudaMemcpy(db0, &hb0, sizeof(GdpRingLaneBatch), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(db1, &hb1, sizeof(GdpRingLaneBatch), cudaMemcpyHostToDevice));
+
+        launch_gdp_causal_conv1d_silu_lanes_dev(dq, QKVG_DIM, dcw, db0, B, 1, dqconv, CONV_DIM, stream);
+        launch_gdp_householder3_recurrent_lanes_dev(dqconv, ddb, dA, ddt, db0, B, 1, dattn, stream, H);
+        launch_gdp_gated_rmsnorm(dattn, dq + CONV_DIM, QKVG_DIM, don, dno0, totR, H, V, 1e-5f, stream);
+
+        launch_gdp_decode_fused_nano_lanes_dev(dq, QKVG_DIM, dcw, ddb, dA, ddt, don, 1e-5f, db1, B, 1, dno1, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<uint16_t> ho0(size_t(totR) * H * V), ho1(size_t(totR) * H * V);
+        NC_CUDA_CHECK(cudaMemcpy(ho0.data(), dno0, ho0.size() * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(ho1.data(), dno1, ho1.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ho0.size(); ++i) if (ho0[i] != ho1[i]) ++diffs;
+        // Also check ssm_anchor, conv_ring, ssm_replay bit-exact on lane 0!
+        std::vector<uint32_t> hs0(ssm_el), hs1(ssm_el), hr0(replay_el), hr1(replay_el);
+        std::vector<uint16_t> hc0(conv_ring_el), hc1(conv_ring_el);
+        NC_CUDA_CHECK(cudaMemcpy(hs0.data(), dssm0[0], ssm_el * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(hs1.data(), dssm1[0], ssm_el * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(hr0.data(), drep0[0], replay_el * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(hr1.data(), drep1[0], replay_el * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(hc0.data(), dcr0[0], conv_ring_el * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(hc1.data(), dcr1[0], conv_ring_el * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ssm_el; ++i) if (hs0[i] != hs1[i]) ++diffs;
+        for (size_t i = 0; i < replay_el; ++i) if (hr0[i] != hr1[i]) ++diffs;
+        for (size_t i = 0; i < conv_ring_el; ++i) if (hc0[i] != hc1[i]) ++diffs;
+
+        // Microbenchmark 32 layers equivalent
+        for (int w = 0; w < 5; ++w) {
+            launch_gdp_causal_conv1d_silu_lanes_dev(dq, QKVG_DIM, dcw, db0, B, 1, dqconv, CONV_DIM, stream);
+            launch_gdp_householder3_recurrent_lanes_dev(dqconv, ddb, dA, ddt, db0, B, 1, dattn, stream, H);
+            launch_gdp_gated_rmsnorm(dattn, dq + CONV_DIM, QKVG_DIM, don, dno0, totR, H, V, 1e-5f, stream);
+        }
+        NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+        for (int it = 0; it < 32; ++it) {
+            launch_gdp_causal_conv1d_silu_lanes_dev(dq, QKVG_DIM, dcw, db0, B, 1, dqconv, CONV_DIM, stream);
+            launch_gdp_householder3_recurrent_lanes_dev(dqconv, ddb, dA, ddt, db0, B, 1, dattn, stream, H);
+            launch_gdp_gated_rmsnorm(dattn, dq + CONV_DIM, QKVG_DIM, don, dno0, totR, H, V, 1e-5f, stream);
+        }
+        NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+        NC_CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms_old = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms_old, e0, e1));
+
+        for (int w = 0; w < 5; ++w)
+            launch_gdp_decode_fused_nano_lanes_dev(dq, QKVG_DIM, dcw, ddb, dA, ddt, don, 1e-5f, db1, B, 1, dno1, stream);
+        NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+        for (int it = 0; it < 32; ++it)
+            launch_gdp_decode_fused_nano_lanes_dev(dq, QKVG_DIM, dcw, ddb, dA, ddt, don, 1e-5f, db1, B, 1, dno1, stream);
+        NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+        NC_CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms_new = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms_new, e0, e1));
+        std::printf("    [71C GDP Fused 32L B=%2d R=%2d] old3=%.3f ms  fused1=%.3f ms  (%.2fx, %+.3f ms/step)\n",
+                    B, totR, ms_old, ms_new, ms_old / std::max(ms_new, 1e-4f), ms_new - ms_old);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    for (int l = 0; l < MAX_L; ++l) {
+        cudaFree(dcr0[l]); cudaFree(dcr1[l]); cudaFree(dssm0[l]); cudaFree(dssm1[l]); cudaFree(drep0[l]); cudaFree(drep1[l]);
+    }
+    cudaFree(db0); cudaFree(db1); cudaFree(dq); cudaFree(ddb); cudaFree(dcw); cudaFree(dA); cudaFree(ddt); cudaFree(don);
+    cudaFree(dqconv); cudaFree(dattn); cudaFree(dno0); cudaFree(dno1);
     return diffs;
 }
 

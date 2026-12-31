@@ -1062,7 +1062,9 @@ void launch_moe_mxfp4_latent(
     int32_t* gather_idx_scratch      = nullptr, // [T * 10]
     float* gather_wt_scratch         = nullptr, // [T * 10]
     bool skip_f32_to_bf16            = false,
-    bool* out_deferred_og10          = nullptr
+    bool* out_deferred_og10          = nullptr,
+    const __nv_bfloat16* routed_norm_w = nullptr,
+    float norm_eps                   = 1e-5f
 );
 
 // Round 2 Bet 1A: Exhaustive 256x256 GPU parity check for FP4x2->BF16x2 LUT + HMUL2.BF16_V2
@@ -1174,6 +1176,25 @@ int launch_test_r10_moe_pf_fast_parity(cudaStream_t stream);
 int launch_test_r9_dsa_radix_parity(cudaStream_t stream);
 int launch_test_r9_gdp_inv3_parity(cudaStream_t stream);
 int launch_test_r10_gdp_trim_tri_parity(cudaStream_t stream);
+// Wave 2+3 Nano SM121a lossless wins:
+void launch_gdp_decode_fused_nano_lanes_dev(
+    const __nv_bfloat16* qkv_gate,
+    int qkv_gate_stride,
+    const __nv_bfloat16* conv_w,
+    const __nv_bfloat16* decay_beta,
+    const __nv_bfloat16* A_log,
+    const __nv_bfloat16* dt_bias,
+    const __nv_bfloat16* o_norm,
+    float norm_eps,
+    const GdpRingLaneBatch* d_batch,
+    int num_lanes,
+    int gdp_idx,
+    __nv_bfloat16* norm_out,
+    cudaStream_t stream);
+int launch_test_wave2_bf16_kcoop_nano(cudaStream_t stream);
+int launch_test_wave2_moe_fuse_norm(cudaStream_t stream);
+int launch_test_wave3_gdp_decode_fused_nano(cudaStream_t stream);
+int launch_test_wave2_mxfp8_bn16_ring_bench(cudaStream_t stream);
 int launch_test_r9_sb_exc4_parity(cudaStream_t stream);
 int launch_test_r6_w1_2np_parity(cudaStream_t stream);
 int launch_test_r6_qmma_ind_a_parity(cudaStream_t stream);
