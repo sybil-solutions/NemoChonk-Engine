@@ -590,7 +590,7 @@ struct RdmaPfSegment {
     uint32_t band_lines = 0;
 };
 struct RdmaPfPlan {
-    static constexpr int MAX_SEG = 4;
+    static constexpr int MAX_SEG = 8;
     RdmaPfSegment seg[MAX_SEG];
     int      n_seg     = 0;
     uint32_t max_lines = 0;   // budget in 128-byte cache lines

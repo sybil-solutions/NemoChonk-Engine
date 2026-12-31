@@ -7993,7 +7993,7 @@ void launch_sparse_mqa_fp8_attn(
                 if (tiles < 0) {
                     const int64_t hist_b = (static_cast<int64_t>(sp_rem) + T_rem) * SPARSE_MQA_FP8_ROW_BYTES;
                     if (hist_b <= 20000000LL)      tiles = TILES_TOT; // <= 20 MB (<= 38K): whole history fits in 24 MB L2
-                    else if (hist_b <= 80000000LL) tiles = 16;        // 20..80 MB (38K..152K): 4 segments fit in L2
+                    else if (hist_b <= 160000000LL) tiles = 16;       // 20..160 MB (38K..303K): 4 segments optimal on GB10 L2
                     else                           tiles = 8;         // > 80 MB (> 152K): 8 segments fit in L2
                 }
                 if (tiles > 0 && tiles < TILES_TOT && T_rem >= 2 * env_h8_seg_rows) {

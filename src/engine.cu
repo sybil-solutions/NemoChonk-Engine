@@ -6548,22 +6548,55 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
 
     // Round 17: Band-interleaved L2 weight prefetch plans executed by extra CTAs during decode AllReduce waits!
     const int pf_ctas = use_ar_v2 ? pf_plan_ctas_ : 0;
-    auto pf_add = [](RdmaPfPlan& pl, const LinearWeight& W) {
-        if (W.data == nullptr || pl.n_seg >= RdmaPfPlan::MAX_SEG) return;
+    auto pf_add_raw = [](RdmaPfPlan& pl, const void* ptr, size_t bytes, int bands) {
+        if (ptr == nullptr || bytes < 128 || pl.n_seg >= RdmaPfPlan::MAX_SEG) return;
         RdmaPfSegment& sg = pl.seg[pl.n_seg];
-        sg.ptr = static_cast<const uint8_t*>(W.data);
-        const size_t bytes = W.data_bytes();
-        const int bands = (W.mode == WeightQuantMode::FITQ2) ? (W.N >> 4) : 1;
-        if (bands <= 0 || (bytes / bands) % 128 != 0 || (reinterpret_cast<uintptr_t>(sg.ptr) & 127u) != 0) {
+        sg.ptr = static_cast<const uint8_t*>(ptr);
+        if (bands <= 0 || (bytes / static_cast<size_t>(bands)) % 128 != 0 ||
+            (reinterpret_cast<uintptr_t>(sg.ptr) & 127u) != 0) {
             sg.bands = 1; sg.band_lines = static_cast<uint32_t>(bytes >> 7);
         } else {
-            sg.bands = static_cast<uint32_t>(bands); sg.band_lines = static_cast<uint32_t>((bytes / bands) >> 7);
+            sg.bands = static_cast<uint32_t>(bands);
+            sg.band_lines = static_cast<uint32_t>((bytes / static_cast<size_t>(bands)) >> 7);
         }
         ++pl.n_seg;
     };
+    static const bool env_pf_sidecars = []() {
+        const char* e = std::getenv("NC_RDMA_PF_SIDECARS");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    auto pf_add = [&](RdmaPfPlan& pl, const LinearWeight& W) {
+        if (pl.n_seg >= RdmaPfPlan::MAX_SEG) return;
+        // Iter 10: Prefetch the ACTUAL live decode sidecars (Stage-B mx8_sb & BF16-P12) instead of dead raw W.data!
+        if (env_pf_sidecars && W.mode == WeightQuantMode::MXFP8 &&
+            W.mx8_sb_tiles != nullptr && W.mx8_sb_meta != nullptr && W.K == 3072 && (W.N % 32) == 0) {
+            pf_add_raw(pl, W.mx8_sb_meta,  mx8_sb3072_meta_bytes(W.N),  1);
+            pf_add_raw(pl, W.mx8_sb_tiles, mx8_sb3072_tiles_bytes(W.N), W.N / 32);
+            return;
+        }
+        if (env_pf_sidecars && W.mode == WeightQuantMode::BF16 &&
+            W.bf16_p12_tiles != nullptr && W.bf16_p12_meta != nullptr && (W.N % 32) == 0 && (W.K % 128) == 0) {
+            pf_add_raw(pl, W.bf16_p12_meta,  bf16_p12_meta_bytes(W.N),       1);
+            pf_add_raw(pl, W.bf16_p12_tiles, bf16_p12_tiles_bytes(W.N, W.K), W.N / 32);
+            return;
+        }
+        if (W.data == nullptr) return;
+        const int bands = (W.mode == WeightQuantMode::FITQ2) ? (W.N >> 4) : 1;
+        pf_add_raw(pl, W.data, W.data_bytes(), bands);
+    };
     auto pf_add_shard = [&](RdmaPfPlan& pl, const LinearWeight& W, bool sharded) {
-        if (sharded && W.mode == WeightQuantMode::FITQ2) pf_add(pl, slice_fitq_linear_rows(W, tp_.rank() * (W.N / tp), W.N / tp));
-        else pf_add(pl, W);
+        if (sharded && W.mode == WeightQuantMode::FITQ2) {
+            pf_add(pl, slice_fitq_linear_rows(W, tp_.rank() * (W.N / tp), W.N / tp));
+        } else if (sharded && env_pf_sidecars && W.mode == WeightQuantMode::BF16 &&
+                   W.bf16_p12_tiles != nullptr && W.bf16_p12_meta != nullptr) {
+            const int n_loc = W.N / tp;
+            if ((n_loc % 32) == 0 && (W.K % 128) == 0) {
+                pf_add_raw(pl, W.bf16_p12_meta,  bf16_p12_meta_bytes(n_loc),       1);
+                pf_add_raw(pl, W.bf16_p12_tiles, bf16_p12_tiles_bytes(n_loc, W.K), n_loc / 32);
+            }
+        } else {
+            pf_add(pl, W);
+        }
     };
     auto pf_new = [&]() { RdmaPfPlan pl{}; pl.ctas = pf_ctas; pl.max_lines = pf_plan_kib_ << 3; return pl; };
 
@@ -6700,7 +6733,14 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         const void* pf_next_ptr = nullptr;
         uint32_t pf_next_bytes  = 0u;
         auto pick_pf = [&](const LinearWeight& W, const void*& p, uint32_t& b) {
-            if (rdma_l2pf_bytes_ == 0u || W.data == nullptr) { p = nullptr; b = 0u; return; }
+            if (rdma_l2pf_bytes_ == 0u) { p = nullptr; b = 0u; return; }
+            if (env_pf_sidecars && W.mode == WeightQuantMode::MXFP8 &&
+                W.mx8_sb_tiles != nullptr && W.K == 3072 && (W.N % 32) == 0) {
+                p = W.mx8_sb_tiles;
+                b = static_cast<uint32_t>(std::min<size_t>(rdma_l2pf_bytes_, mx8_sb3072_tiles_bytes(W.N)));
+                return;
+            }
+            if (W.data == nullptr) { p = nullptr; b = 0u; return; }
             size_t wb = W.data_bytes();
             p = W.data;
             b = static_cast<uint32_t>(std::min<size_t>(rdma_l2pf_bytes_, wb));
@@ -6713,6 +6753,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                     LinearWeight gw{};
                     gw.N = cfg.moe_num_experts / tp; gw.K = cfg.dim; gw.mode = WeightQuantMode::BF16;
                     gw.data = const_cast<__nv_bfloat16*>(nb.moe.gate_weight) + static_cast<size_t>(tp_.rank()) * gw.N * cfg.dim;
+                    gw.bf16_p12_tiles = nb.moe.gate_p12_tiles;
+                    gw.bf16_p12_meta  = nb.moe.gate_p12_meta;
                     pf_add(pl_next, gw);
                     pf_add_shard(pl_next, nb.moe.routed_down_proj, true);
                 }
