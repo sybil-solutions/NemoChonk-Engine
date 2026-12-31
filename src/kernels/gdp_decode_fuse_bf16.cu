@@ -73,7 +73,11 @@ __device__ __forceinline__ bool last_head_block(int32_t* counter, int blocks, in
     return s_last != 0;
 }
 
+template <bool EARLY_WO>
 __global__ void __launch_bounds__(256) gdp_decode_fuse_bf16_kernel(GdpFuseBf16Args a) {
+#if __CUDA_ARCH__ >= 900
+    if constexpr (EARLY_WO) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     const GdpRingLaneBatch& batch = *a.batch;
     const int head = blockIdx.x, v_tile = blockIdx.y, l = blockIdx.z;
     if (l >= batch.num_lanes) return;
@@ -350,7 +354,15 @@ bool launch_gdp_decode_fuse_bf16(
     a.qkvg = qkvg; a.conv_w = conv_w; a.beta = beta; a.A_log = A_log; a.dt_bias = dt_bias;
     a.norm_w = norm_w; a.batch = d_batch; a.attn_out = attn_out; a.norm_out = norm_out;
     a.arrive = g_gdp_fuse_buf.d_arrive; a.stride = stride; a.heads = heads; a.layer = layer; a.eps = eps;
-    gdp_decode_fuse_bf16_kernel<<<dim3(heads, TILES, lanes), 256, 0, stream>>>(a);
+    static const bool env_pdl = []() {
+        const char* e = std::getenv("NC_MX8_PDL");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    if (env_pdl) {
+        gdp_decode_fuse_bf16_kernel<true><<<dim3(heads, TILES, lanes), 256, 0, stream>>>(a);
+    } else {
+        gdp_decode_fuse_bf16_kernel<false><<<dim3(heads, TILES, lanes), 256, 0, stream>>>(a);
+    }
     return true;
 }
 

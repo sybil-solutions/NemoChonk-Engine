@@ -3916,14 +3916,22 @@ void NemoChonkEngine::forward_trunk_range(
                         return e ? (std::atoi(e) != 0) : true;
                     }();
                     const bool use_stripe_v2 = env_p7a_stripe_v2 && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
+                    static const int env_nano_sp_t0_pct = []() {
+                        const char* e = std::getenv("NC_NANO_SP_T0_PCT");
+                        return e ? std::max(1, std::min(80, std::atoi(e))) : 15;
+                    }();
+                    static const int env_nano_sp_t1_pct = []() {
+                        const char* e = std::getenv("NC_NANO_SP_T1_PCT");
+                        return e ? std::max(1, std::min(80, std::atoi(e))) : 42;
+                    }();
                     const int n_p_tot = T / seq_pair_rows;
                     int T0 = is_nano_tp2_seq
-                        ? (std::max(1, (n_p_tot * 28) / 100) * seq_pair_rows)
+                        ? (std::max(1, (n_p_tot * env_nano_sp_t0_pct) / 100) * seq_pair_rows)
                         : (use_stripe_v2
                             ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
                             : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows));
                     int T1 = is_nano_tp2_seq
-                        ? (std::max(1, (n_p_tot * 38) / 100) * seq_pair_rows)
+                        ? (std::max(1, (n_p_tot * env_nano_sp_t1_pct) / 100) * seq_pair_rows)
                         : (use_stripe_v2
                             ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
                             : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows));
@@ -4505,14 +4513,22 @@ void NemoChonkEngine::forward_trunk_range(
                         return e ? (std::atoi(e) != 0) : true;
                     }();
                     const bool use_stripe_v2_n = env_p7a_stripe_v2_n && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
+                    static const int env_nano_sp_t0_pct_n = []() {
+                        const char* e = std::getenv("NC_NANO_SP_T0_PCT");
+                        return e ? std::max(1, std::min(80, std::atoi(e))) : 15;
+                    }();
+                    static const int env_nano_sp_t1_pct_n = []() {
+                        const char* e = std::getenv("NC_NANO_SP_T1_PCT");
+                        return e ? std::max(1, std::min(80, std::atoi(e))) : 42;
+                    }();
                     const int n_p_tot_n = T / seq_pair_rows;
                     int T0 = is_nano_tp2_seq
-                        ? (std::max(1, (n_p_tot_n * 28) / 100) * seq_pair_rows)
+                        ? (std::max(1, (n_p_tot_n * env_nano_sp_t0_pct_n) / 100) * seq_pair_rows)
                         : (use_stripe_v2_n
                             ? ((T >= 7 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
                             : ((T >= 6 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows));
                     int T1 = is_nano_tp2_seq
-                        ? (std::max(1, (n_p_tot_n * 38) / 100) * seq_pair_rows)
+                        ? (std::max(1, (n_p_tot_n * env_nano_sp_t1_pct_n) / 100) * seq_pair_rows)
                         : (use_stripe_v2_n
                             ? ((T >= 5 * seq_pair_rows) ? 2 * seq_pair_rows : seq_pair_rows)
                             : ((T >= 6 * seq_pair_rows) ? 3 * seq_pair_rows : seq_pair_rows));
@@ -12394,8 +12410,11 @@ void allocate_multi_stream_depths_v3(
         std::sort(order.begin(), order.end(), [&](int a, int b) {
             return lane_rank_d0(a) > lane_rank_d0(b);
         });
-        const int step = (B >= 9 && env_partial_buckets) ? 4 : 1;
-        for (int extra = 0; extra <= budget; extra += step) {
+        static const bool env_nano_c16_buckets = []() {
+            const char* e = std::getenv("NC_NANO_C16_BUCKETS");
+            return e ? (std::atoi(e) != 0) : true;
+        }();
+        auto eval_extra = [&](int extra) {
             for (int b = 0; b < B; ++b) cur_ks[b] = 0;
             int rem = extra;
             // Greedy marginal fill across all depths up to cap (1..6), not only levels 1..2.
@@ -12409,6 +12428,18 @@ void allocate_multi_stream_depths_v3(
                 }
             }
             eval_and_update();
+        };
+        if (is_nano_tp2 && env_nano_c16_buckets && B >= 10) {
+            // Coarse graph-stable buckets for B >= 10: {0, min(B, budget), budget} (e.g. R in {16, 32} at B=16).
+            eval_extra(0);
+            int e1 = std::min(B, budget);
+            if (e1 > 0) eval_extra(e1);
+            if (budget > e1) eval_extra(budget);
+        } else {
+            const int step = (B >= 9 && env_partial_buckets) ? 4 : 1;
+            for (int extra = 0; extra <= budget; extra += step) {
+                eval_extra(extra);
+            }
         }
     }
 
