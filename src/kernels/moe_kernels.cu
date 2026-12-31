@@ -7425,9 +7425,13 @@ void dispatch_moe_prefill_v4_impl(
             }
         }
 
-        const int max_tiles_global = std::min(E, (total_slots / (MOE_SMALL_MAX_M + 1)) + 1) + (total_slots / bm_sel) + 1;
-        const int w1_ty = (cohort_rows > 0) ? std::min(max_tiles_global, std::max(32, (cohort_rows / 48) + 16)) : max_tiles_global;
-        const int w2_ty = (cohort_rows > 0) ? std::min(max_tiles_global, std::max(48, (cohort_rows / 32) + 24)) : max_tiles_global;
+        const int min_m_tile = std::max(1, small_max + 1);
+        const int max_tiles_global = std::min(E, (total_slots / min_m_tile) + 1) + (total_slots / bm_sel) + 1;
+        const int max_cohort_tiles = (cohort_rows > 0)
+            ? std::min(max_tiles_global, std::min(E, (cohort_rows / min_m_tile) + 1) + (cohort_rows / bm_sel) + 2)
+            : max_tiles_global;
+        const int w1_ty = max_cohort_tiles;
+        const int w2_ty = max_cohort_tiles;
 
         const bool use_w2_bn64 = (!qmma_mode && pair_epi && use_bm96); // borrow pair_epi flag for Track A W2 BN=64 ablation!
         const int w2_nb_eff = use_w2_bn64 ? ((L + 63) / 64) : w2_nb;

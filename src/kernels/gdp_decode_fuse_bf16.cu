@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(256, 4) gdp_decode_fuse_bf16_kernel(GdpFuseBf1
     __nv_bfloat16* ring_layer = batch.conv_ring[l] + static_cast<size_t>(a.layer) * conv_layer;
     const __nv_bfloat16* hist = ring_layer + static_cast<size_t>(cbuf) * slab;
 
-    const bool fast_single = (T <= CHUNK);
+    const bool fast_single = (T <= CHUNK) && wr;
     if (fast_single) {
         // Fast decode path (T <= 8): scalar w/h (zero register arrays -> <=64 regs, 4 CTAs/SM!)
         // AND inline conv_ring update (eliminates redundant hist+qkvg re-reads in last_head_block!).
