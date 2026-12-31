@@ -5506,7 +5506,7 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     const int mw            = rdma_macro_world(ch.world);
     static const bool env_wide_q256 = []() {
         const char* e = std::getenv("NC_RDMA_WIDE_Q256");
-        return e ? (std::atoi(e) != 0) : true;
+        return e ? (std::atoi(e) != 0) : false;
     }();
     // On TP=2 with D<=4096 (e.g. Nano D=3072 -> 256*3072*2 = 1.5 MiB <= 2 MiB slot), widen non-owned
     // wide RS+AG macros from q_rows=128 to q_rows=256 to halve micro-launches and double RDMA burst size!
