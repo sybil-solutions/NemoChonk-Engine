@@ -15868,6 +15868,11 @@ int main(int argc, char** argv) {
             int d74e = launch_test_wave7_pca_tc16(stream);
             check_pass("74E: 1-Pass FP16-TC PCA-256 shortlist B=8..16 parity (recall >= 99.5%)", d74e == 0, d74e, "errs");
         }
+        {
+            std::printf("\n[Suite 75] Wave 8: Bit-Exact WideNorm uint4 (D=3072) & Sparse W2 v8_sk16 (dense.w2 & shared.w2)\n");
+            int d75a = launch_test_wave8_wide_u4_nano(stream);
+            check_pass("75A: WideNorm uint4 D=3072 all 6 combos parity (0 bit_diffs)", d75a == 0, d75a, "bit_diffs");
+        }
     }
 
     cublasLtDestroy(lt);

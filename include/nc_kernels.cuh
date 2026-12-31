@@ -1206,6 +1206,7 @@ int launch_test_wave7_p12_bn16(cudaStream_t stream);
 int launch_test_wave7_moe_dedup_w2(cudaStream_t stream);
 int launch_test_wave7_smqa_short_tc(cudaStream_t stream);
 int launch_test_wave7_pca_tc16(cudaStream_t stream);
+int launch_test_wave8_wide_u4_nano(cudaStream_t stream);
 int launch_test_r9_sb_exc4_parity(cudaStream_t stream);
 int launch_test_r6_w1_2np_parity(cudaStream_t stream);
 int launch_test_r6_qmma_ind_a_parity(cudaStream_t stream);

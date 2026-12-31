@@ -204,6 +204,191 @@ __global__ void wide_write_dual_read_rmsnorm_kernel_cutlass(
 #endif
 }
 
+
+static int g_wide_u4_nano_ovr = -1;
+inline bool use_wide_u4_nano() {
+    if (g_wide_u4_nano_ovr >= 0) return g_wide_u4_nano_ovr != 0;
+    static const bool v = []() {
+        const char* e = std::getenv("NC_WIDE_U4_NANO");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    return v;
+}
+
+// Wave 8A: Bit-exact uint4 (16-byte) vectorized Wide-Residual Write + Dual Read + RMSNorm for Nano D=3072!
+// - 8x fewer global LDG/STG transactions (coalesced uint4 for streams, updates, weights, outputs)
+// - 12 KiB SMEM (half of 24 KiB scalar kernel -> higher occupancy on GB10)
+// - Phase 2 sums s_mix1/s_mix2 in EXACT stride-256 order -> 0 bit_diffs guaranteed vs scalar!
+template <bool DO_WRITE, bool HAS_EXTRA, bool DO_READ1, bool DO_READ2>
+__global__ void wide_write_dual_read_rmsnorm_nano3072_u4_k(
+    __nv_bfloat16* __restrict__ wide_streams,
+    const __nv_bfloat16* __restrict__ update,
+    const __nv_bfloat16* __restrict__ extra_update,
+    const __nv_bfloat16* __restrict__ write_logit,
+    const __nv_bfloat16* __restrict__ retention_logit,
+    float max_forget,
+    const __nv_bfloat16* __restrict__ read1_logit,
+    const __nv_bfloat16* __restrict__ norm1_weight,
+    __nv_bfloat16* __restrict__ out1_normed,
+    const __nv_bfloat16* __restrict__ read2_logit,
+    const __nv_bfloat16* __restrict__ norm2_weight,
+    __nv_bfloat16* __restrict__ out2_normed,
+    int T, int num_streams, float eps)
+{
+    constexpr int D = 3072;
+    constexpr int V4 = D / 8; // 384
+    int t = blockIdx.x;
+    if (t >= T) return;
+
+    __shared__ float smem[8];
+    __shared__ float s_write[4];
+    __shared__ float s_ret[4];
+    __shared__ float s_r1[4];
+    __shared__ float s_r2[4];
+    __align__(16) __shared__ __nv_bfloat16 s_mix1[DO_READ1 ? D : 8];
+    __align__(16) __shared__ __nv_bfloat16 s_mix2[DO_READ2 ? D : 8];
+
+    int tid = threadIdx.x;
+    if (tid < num_streams) {
+        int s = tid;
+        if constexpr (DO_WRITE) {
+            s_write[s] = sigmoidf_fast(__bfloat162float(write_logit[s])) * 2.0f;
+            s_ret[s]   = 1.0f - max_forget * sigmoidf_fast(-__bfloat162float(retention_logit[s]));
+        }
+        if constexpr (DO_READ1) {
+            float f1 = sigmoidf_fast(__bfloat162float(read1_logit[s]));
+            s_r1[s] = __bfloat162float(__float2bfloat16(f1));
+        }
+        if constexpr (DO_READ2) {
+            float f2 = sigmoidf_fast(__bfloat162float(read2_logit[s]));
+            s_r2[s] = __bfloat162float(__float2bfloat16(f2));
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(t) * num_streams * D;
+    const __nv_bfloat16* row_upd = DO_WRITE ? (update + static_cast<int64_t>(t) * D) : nullptr;
+    const __nv_bfloat16* row_ext = (DO_WRITE && HAS_EXTRA) ? (extra_update + static_cast<int64_t>(t) * D) : nullptr;
+
+    // Phase 1: Coalesced 16-byte uint4 global read/update/write + store mixed BF16 to SMEM
+    for (int v = tid; v < V4; v += 256) {
+        int d0 = v << 3;
+        float upd[8];
+        if constexpr (DO_WRITE) {
+            uint4 uu = *reinterpret_cast<const uint4*>(row_upd + d0);
+            const __nv_bfloat16* pu = reinterpret_cast<const __nv_bfloat16*>(&uu);
+            if constexpr (HAS_EXTRA) {
+                uint4 ue = *reinterpret_cast<const uint4*>(row_ext + d0);
+                const __nv_bfloat16* pe = reinterpret_cast<const __nv_bfloat16*>(&ue);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) upd[i] = __bfloat162float(pu[i]) + __bfloat162float(pe[i]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) upd[i] = __bfloat162float(pu[i]);
+            }
+        }
+        float m1[8], m2[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) { m1[i] = 0.0f; m2[i] = 0.0f; }
+
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                uint4* sp = reinterpret_cast<uint4*>(row_streams + static_cast<int64_t>(s) * D + d0);
+                uint4 us = *sp;
+                __nv_bfloat16* ps = reinterpret_cast<__nv_bfloat16*>(&us);
+                float ws = DO_WRITE ? s_write[s] : 0.0f;
+                float rs = DO_WRITE ? s_ret[s]   : 0.0f;
+                float r1 = DO_READ1 ? s_r1[s]    : 0.0f;
+                float r2 = DO_READ2 ? s_r2[s]    : 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float xv = __bfloat162float(ps[i]);
+                    if constexpr (DO_WRITE) {
+                        xv = fmaf(upd[i], ws, xv * rs);
+                        __nv_bfloat16 xb = __float2bfloat16(xv);
+                        ps[i] = xb;
+                        xv = __bfloat162float(xb);
+                    }
+                    if constexpr (DO_READ1) m1[i] = fmaf(r1, xv, m1[i]);
+                    if constexpr (DO_READ2) m2[i] = fmaf(r2, xv, m2[i]);
+                }
+                if constexpr (DO_WRITE) *sp = us;
+            }
+        }
+        if constexpr (DO_READ1) {
+            uint4 u1;
+            __nv_bfloat16* p1 = reinterpret_cast<__nv_bfloat16*>(&u1);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) p1[i] = __float2bfloat16(m1[i]);
+            *reinterpret_cast<uint4*>(&s_mix1[d0]) = u1;
+        }
+        if constexpr (DO_READ2) {
+            uint4 u2;
+            __nv_bfloat16* p2 = reinterpret_cast<__nv_bfloat16*>(&u2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) p2[i] = __float2bfloat16(m2[i]);
+            *reinterpret_cast<uint4*>(&s_mix2[d0]) = u2;
+        }
+    }
+    if constexpr (!DO_READ1 && !DO_READ2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+    __syncthreads();
+
+    // Phase 2: Exact stride-256 sum order matching scalar kernel (0 bit_diffs guaranteed!)
+    float ss1 = 0.0f, ss2 = 0.0f;
+    #pragma unroll
+    for (int d = tid; d < D; d += 256) {
+        if constexpr (DO_READ1) { float x1 = __bfloat162float(s_mix1[d]); ss1 += x1 * x1; }
+        if constexpr (DO_READ2) { float x2 = __bfloat162float(s_mix2[d]); ss2 += x2 * x2; }
+    }
+    float inv_rms1 = 0.0f, inv_rms2 = 0.0f;
+    if constexpr (DO_READ1) {
+        float total1 = block_reduce_sum<256>(ss1, smem);
+        inv_rms1 = rsqrtf(total1 / static_cast<float>(D) + eps);
+    }
+    if constexpr (DO_READ2) {
+        float total2 = block_reduce_sum<256>(ss2, smem);
+        inv_rms2 = rsqrtf(total2 / static_cast<float>(D) + eps);
+    }
+
+    // Phase 3: Coalesced 16-byte uint4 weight reads & normed output writes
+    __nv_bfloat16* out1_row = DO_READ1 ? (out1_normed + static_cast<int64_t>(t) * D) : nullptr;
+    __nv_bfloat16* out2_row = DO_READ2 ? (out2_normed + static_cast<int64_t>(t) * D) : nullptr;
+    for (int v = tid; v < V4; v += 256) {
+        int d0 = v << 3;
+        if constexpr (DO_READ1) {
+            uint4 uw = *reinterpret_cast<const uint4*>(norm1_weight + d0);
+            uint4 ux = *reinterpret_cast<const uint4*>(&s_mix1[d0]);
+            const __nv_bfloat16* pw = reinterpret_cast<const __nv_bfloat16*>(&uw);
+            const __nv_bfloat16* px = reinterpret_cast<const __nv_bfloat16*>(&ux);
+            uint4 uo;
+            __nv_bfloat16* po = reinterpret_cast<__nv_bfloat16*>(&uo);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) po[i] = __float2bfloat16(__bfloat162float(px[i]) * inv_rms1 * __bfloat162float(pw[i]));
+            *reinterpret_cast<uint4*>(out1_row + d0) = uo;
+        }
+        if constexpr (DO_READ2) {
+            uint4 uw = *reinterpret_cast<const uint4*>(norm2_weight + d0);
+            uint4 ux = *reinterpret_cast<const uint4*>(&s_mix2[d0]);
+            const __nv_bfloat16* pw = reinterpret_cast<const __nv_bfloat16*>(&uw);
+            const __nv_bfloat16* px = reinterpret_cast<const __nv_bfloat16*>(&ux);
+            uint4 uo;
+            __nv_bfloat16* po = reinterpret_cast<__nv_bfloat16*>(&uo);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) po[i] = __float2bfloat16(__bfloat162float(px[i]) * inv_rms2 * __bfloat162float(pw[i]));
+            *reinterpret_cast<uint4*>(out2_row + d0) = uo;
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 // Round 14 Bet 3: Vectorized uint2 (4xBF16 = 64-bit) 512-thread Wide-Residual Write + Dual Read + RMSNorm
 // for Flash prefill (D=5632, T>16): lifts 52L wide_residual bandwidth from ~207 to ~223 GB/s (-15.6 ms / 4K chunk),
 // with 0-bit diff on wide_streams and cos >= 0.999999 on normed outputs.
@@ -1122,6 +1307,35 @@ void launch_wide_write_dual_read_rmsnorm(
         return;
     }
 
+    if (D == 3072 && num_streams <= 3 && use_wide_u4_nano()) {
+        if (!has_extra && !has_r1 && !has_r2) {
+            wide_write_dual_read_rmsnorm_nano3072_u4_k<true, false, false, false><<<T, 256, 0, stream>>>(
+                wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, T, num_streams, eps);
+        } else if (!has_extra && has_r1 && !has_r2) {
+            wide_write_dual_read_rmsnorm_nano3072_u4_k<true, false, true, false><<<T, 256, 0, stream>>>(
+                wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
+                read1_logit, norm1_weight, out1_normed, nullptr, nullptr, nullptr, T, num_streams, eps);
+        } else if (!has_extra && has_r1 && has_r2) {
+            wide_write_dual_read_rmsnorm_nano3072_u4_k<true, false, true, true><<<T, 256, 0, stream>>>(
+                wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
+                read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, T, num_streams, eps);
+        } else if (has_extra && !has_r1 && !has_r2) {
+            wide_write_dual_read_rmsnorm_nano3072_u4_k<true, true, false, false><<<T, 256, 0, stream>>>(
+                wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, T, num_streams, eps);
+        } else if (has_extra && has_r1 && !has_r2) {
+            wide_write_dual_read_rmsnorm_nano3072_u4_k<true, true, true, false><<<T, 256, 0, stream>>>(
+                wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
+                read1_logit, norm1_weight, out1_normed, nullptr, nullptr, nullptr, T, num_streams, eps);
+        } else {
+            wide_write_dual_read_rmsnorm_nano3072_u4_k<true, true, true, true><<<T, 256, 0, stream>>>(
+                wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
+                read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, T, num_streams, eps);
+        }
+        return;
+    }
+
     if (!has_extra && !has_r1 && !has_r2) {
         wide_write_dual_read_rmsnorm_kernel_cutlass<256, true, false, false, false><<<T, 256, 0, stream>>>(
             wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
@@ -1596,6 +1810,90 @@ int launch_test_r8_wide_mx8_parity(cudaStream_t stream) {
         cudaFree(dn1a); cudaFree(dn1b); cudaFree(dn2a); cudaFree(dn2b);
         cudaFree(dfp0); cudaFree(dfp1); cudaFree(dsc0); cudaFree(dsc1);
     }
+    return diffs;
+}
+
+
+int launch_test_wave8_wide_u4_nano(cudaStream_t stream) {
+    int diffs = 0;
+    constexpr int D = 3072, NS = 3, MAX_T = 32;
+    uint32_t rng = 0x8A307201u;
+    auto rf = [&]() { rng = rng * 1664525u + 1013904223u; return (static_cast<float>(rng & 0xFFFFu) / 32768.0f - 1.0f) * 0.6f; };
+
+    std::vector<__nv_bfloat16> hw(MAX_T * NS * D), hu(MAX_T * D), he(MAX_T * D), hn1(D), hn2(D), hl(12);
+    for (auto& v : hw)  v = __float2bfloat16(rf());
+    for (auto& v : hu)  v = __float2bfloat16(rf());
+    for (auto& v : he)  v = __float2bfloat16(rf());
+    for (auto& v : hn1) v = __float2bfloat16(1.0f + rf() * 0.2f);
+    for (auto& v : hn2) v = __float2bfloat16(1.0f + rf() * 0.2f);
+    for (auto& v : hl)  v = __float2bfloat16(rf());
+
+    __nv_bfloat16 *dw0, *dw1, *du, *de, *dn1, *dn2, *dl, *o1a, *o1b, *o2a, *o2b;
+    NC_CUDA_CHECK(cudaMalloc(&dw0, hw.size() * 2)); NC_CUDA_CHECK(cudaMalloc(&dw1, hw.size() * 2));
+    NC_CUDA_CHECK(cudaMalloc(&du, hu.size() * 2));  NC_CUDA_CHECK(cudaMalloc(&de, he.size() * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dn1, D * 2));         NC_CUDA_CHECK(cudaMalloc(&dn2, D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dl, 12 * 2));
+    NC_CUDA_CHECK(cudaMalloc(&o1a, MAX_T * D * 2)); NC_CUDA_CHECK(cudaMalloc(&o1b, MAX_T * D * 2));
+    NC_CUDA_CHECK(cudaMalloc(&o2a, MAX_T * D * 2)); NC_CUDA_CHECK(cudaMalloc(&o2b, MAX_T * D * 2));
+    cudaMemcpy(du, hu.data(), hu.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(de, he.data(), he.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn1, hn1.data(), D * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn2, hn2.data(), D * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dl, hl.data(), 12 * 2, cudaMemcpyHostToDevice);
+
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+
+    for (int T : {4, 16, 32}) {
+        int ld = 0;
+        for (int extra = 0; extra <= 1; ++extra) {
+            for (int r2 = 0; r2 <= 1; ++r2) {
+                cudaMemcpy(dw0, hw.data(), size_t(T) * NS * D * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(dw1, hw.data(), size_t(T) * NS * D * 2, cudaMemcpyHostToDevice);
+                const __nv_bfloat16* ep = extra ? de : nullptr;
+                const __nv_bfloat16* r2l = r2 ? (dl + 9) : nullptr;
+                const __nv_bfloat16* n2w = r2 ? dn2 : nullptr;
+                __nv_bfloat16* o2pa = r2 ? o2a : nullptr;
+                __nv_bfloat16* o2pb = r2 ? o2b : nullptr;
+                g_wide_u4_nano_ovr = 0;
+                launch_wide_write_dual_read_rmsnorm(dw0, du, ep, dl, dl + 3, 0.9f, dl + 6, dn1, o1a, r2l, n2w, o2pa, T, D, NS, 1e-5f, stream);
+                g_wide_u4_nano_ovr = 1;
+                launch_wide_write_dual_read_rmsnorm(dw1, du, ep, dl, dl + 3, 0.9f, dl + 6, dn1, o1b, r2l, n2w, o2pb, T, D, NS, 1e-5f, stream);
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<uint16_t> a(T * NS * D), b(T * NS * D);
+                cudaMemcpy(a.data(), dw0, a.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(b.data(), dw1, b.size() * 2, cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < a.size(); ++i) if (a[i] != b[i]) ++ld;
+                a.resize(T * D); b.resize(T * D);
+                cudaMemcpy(a.data(), o1a, a.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(b.data(), o1b, b.size() * 2, cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < a.size(); ++i) if (a[i] != b[i]) ++ld;
+                if (r2) {
+                    cudaMemcpy(a.data(), o2a, a.size() * 2, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(b.data(), o2b, b.size() * 2, cudaMemcpyDeviceToHost);
+                    for (size_t i = 0; i < a.size(); ++i) if (a[i] != b[i]) ++ld;
+                }
+            }
+        }
+        diffs += ld;
+        auto bm = [&](int ovr) -> float {
+            g_wide_u4_nano_ovr = ovr;
+            const int IT = 200;
+            for (int i = 0; i < 20; ++i) launch_wide_write_dual_read_rmsnorm(dw1, du, de, dl, dl + 3, 0.9f, dl + 6, dn1, o1b, dl + 9, dn2, o2b, T, D, NS, 1e-5f, stream);
+            cudaEventRecord(e0, stream);
+            for (int i = 0; i < IT; ++i) launch_wide_write_dual_read_rmsnorm(dw1, du, de, dl, dl + 3, 0.9f, dl + 6, dn1, o1b, dl + 9, dn2, o2b, T, D, NS, 1e-5f, stream);
+            cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+            float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+            return ms * 1000.0f / IT;
+        };
+        float ts = bm(0), tu = bm(1);
+        std::printf("  [75A WideU4 T=%2d] scalar=%.2f us vs u4=%.2f us (%.2fx, 73L: %.2f->%.2f ms) | diffs=%d\n",
+                    T, ts, tu, ts / tu, ts * 73.0f / 1000.0f, tu * 73.0f / 1000.0f, ld);
+    }
+    g_wide_u4_nano_ovr = -1;
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dw0); cudaFree(dw1); cudaFree(du); cudaFree(de); cudaFree(dn1); cudaFree(dn2);
+    cudaFree(dl); cudaFree(o1a); cudaFree(o1b); cudaFree(o2a); cudaFree(o2b);
     return diffs;
 }
 
