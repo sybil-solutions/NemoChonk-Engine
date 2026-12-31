@@ -1,4 +1,5 @@
 #include "nc_kernels.cuh"
+#include "af_knobs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +42,16 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ldmatrix_m8n8_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+    uint32_t smem_addr)
+{
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr));
 }
 
 // Round 6 Frontier 2 + Round 7 Frontier 1: Aligned Planar IndexPage & Bundled 9-Layer Paged KV Helpers!
@@ -2418,7 +2429,7 @@ __device__ __forceinline__ void hist_add_warp_agg(uint32_t* s_hist, uint32_t buc
 // Compute 16x(N_TILES*8) dot-products + ReLU + DSA_H-head weighted sum for one warp!
 //   - DSA_H=4: BQ=64, N_TILES=4 (16x32 per warp, 2 warps cover BK=64)
 //   - DSA_H=8: BQ=32, N_TILES=2 (16x16 per warp, 4 warps cover BK=64)
-template <bool USE_NATIVE_FP8, int DSA_H, int N_TILES>
+template <bool USE_NATIVE_FP8, int DSA_H, int N_TILES, bool USE_LDSM = false>
 __device__ __forceinline__ void dsa_warp_score_16xN(
     const uint8_t* __restrict__ s_Q_base, // [BQ][DSA_H][128] XOR-swizzled
     const uint8_t* __restrict__ s_K_stage,// [64][128] XOR-swizzled
@@ -2436,6 +2447,88 @@ __device__ __forceinline__ void dsa_warp_score_16xN(
     const int qr0 = q_warp_row0 + g;
     const int qr1 = q_warp_row0 + g + 8;
     const int sw_q = (g << 4); // (qr0 & 7) == (qr1 & 7) == g!
+
+    // Bit-exact AF_DSA_LDSM: hoist K loads out of DSA_H loop + Q-reuse across N_TILES/2 pairs via ldmatrix.m8n8.x4
+    if constexpr (USE_LDSM && USE_NATIVE_FP8 && (N_TILES == 2 || N_TILES == 4)) {
+        (void)qr0; (void)qr1; (void)sw_q;
+        constexpr int NP = N_TILES / 2;
+        const int lane_ld = (g << 2) | r;
+        const uint32_t col0_ld = static_cast<uint32_t>((lane_ld & 16) ^ ((lane_ld & 7) << 4));
+        const uint32_t k_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(s_K_stage))
+                                   + static_cast<uint32_t>((k_warp_col0 + (lane_ld & 15)) << 7);
+        const uint32_t q_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(s_Q_base))
+                                   + static_cast<uint32_t>(((q_warp_row0 + (lane_ld & 15)) * DSA_H) << 7);
+
+        uint32_t b0_0[NP][4], b1_0[NP][4], b0_1[NP][4], b1_1[NP][4];
+        #pragma unroll
+        for (int np = 0; np < NP; ++np) {
+            const uint32_t k_base_np = k_smem_base + static_cast<uint32_t>((np * 16) << 7);
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t k_addr = k_base_np + (col0_ld ^ static_cast<uint32_t>(ks << 5));
+                ldmatrix_m8n8_x4(b0_0[np][ks], b0_1[np][ks], b1_0[np][ks], b1_1[np][ks], k_addr);
+            }
+        }
+
+        #pragma unroll 1
+        for (int h = 0; h < DSA_H; ++h) {
+            const uint32_t q_row_addr = q_smem_base + static_cast<uint32_t>(h << 7);
+            float w0, w1;
+            if constexpr (DSA_H == 8) {
+                w0 = (h < 4)
+                    ? ((h < 2) ? ((h == 0) ? w_reg[0][0] : w_reg[1][0]) : ((h == 2) ? w_reg[2][0] : w_reg[3][0]))
+                    : ((h < 6) ? ((h == 4) ? w_reg[4][0] : w_reg[5][0]) : ((h == 6) ? w_reg[6][0] : w_reg[7][0]));
+                w1 = (h < 4)
+                    ? ((h < 2) ? ((h == 0) ? w_reg[0][1] : w_reg[1][1]) : ((h == 2) ? w_reg[2][1] : w_reg[3][1]))
+                    : ((h < 6) ? ((h == 4) ? w_reg[4][1] : w_reg[5][1]) : ((h == 6) ? w_reg[6][1] : w_reg[7][1]));
+            } else {
+                w0 = (h == 0) ? w_reg[0][0] : ((h == 1) ? w_reg[1][0] : ((h == 2) ? w_reg[2][0] : w_reg[3][0]));
+                w1 = (h == 0) ? w_reg[0][1] : ((h == 1) ? w_reg[1][1] : ((h == 2) ? w_reg[2][1] : w_reg[3][1]));
+            }
+
+            float d0_0[NP], d0_1[NP], d0_2[NP], d0_3[NP];
+            float d1_0[NP], d1_1[NP], d1_2[NP], d1_3[NP];
+            #pragma unroll
+            for (int np = 0; np < NP; ++np) {
+                d0_0[np] = 0.0f; d0_1[np] = 0.0f; d0_2[np] = 0.0f; d0_3[np] = 0.0f;
+                d1_0[np] = 0.0f; d1_1[np] = 0.0f; d1_2[np] = 0.0f; d1_3[np] = 0.0f;
+            }
+
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+            ldmatrix_m8n8_x4(a0[0], a1[0], a2[0], a3[0], q_row_addr + col0_ld);
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int cur = ks & 1;
+                if (ks + 1 < 4) {
+                    const int nxt = cur ^ 1;
+                    uint32_t q_addr_nxt = q_row_addr + (col0_ld ^ static_cast<uint32_t>((ks + 1) << 5));
+                    ldmatrix_m8n8_x4(a0[nxt], a1[nxt], a2[nxt], a3[nxt], q_addr_nxt);
+                }
+                #pragma unroll
+                for (int np = 0; np < NP; ++np) {
+                    mma_m16n8k32_e4m3(d0_0[np], d0_1[np], d0_2[np], d0_3[np],
+                                      a0[cur], a1[cur], a2[cur], a3[cur], b0_0[np][ks], b1_0[np][ks]);
+                    mma_m16n8k32_e4m3(d1_0[np], d1_1[np], d1_2[np], d1_3[np],
+                                      a0[cur], a1[cur], a2[cur], a3[cur], b0_1[np][ks], b1_1[np][ks]);
+                }
+            }
+
+            #pragma unroll
+            for (int np = 0; np < NP; ++np) {
+                const int nt0 = np * 2;
+                const int nt1 = nt0 + 1;
+                tot[nt0][0] = fmaf(w0, fmaxf(0.0f, d0_0[np]), tot[nt0][0]);
+                tot[nt0][1] = fmaf(w0, fmaxf(0.0f, d0_1[np]), tot[nt0][1]);
+                tot[nt0][2] = fmaf(w1, fmaxf(0.0f, d0_2[np]), tot[nt0][2]);
+                tot[nt0][3] = fmaf(w1, fmaxf(0.0f, d0_3[np]), tot[nt0][3]);
+                tot[nt1][0] = fmaf(w0, fmaxf(0.0f, d1_0[np]), tot[nt1][0]);
+                tot[nt1][1] = fmaf(w0, fmaxf(0.0f, d1_1[np]), tot[nt1][1]);
+                tot[nt1][2] = fmaf(w1, fmaxf(0.0f, d1_2[np]), tot[nt1][2]);
+                tot[nt1][3] = fmaf(w1, fmaxf(0.0f, d1_3[np]), tot[nt1][3]);
+            }
+        }
+        return;
+    }
 
     #pragma unroll 1
     for (int h = 0; h < DSA_H; ++h) {
@@ -2592,7 +2685,7 @@ __device__ __forceinline__ void compact_row_subgroup4(
 }
 
 // Stage A1: Adaptive uniform individual-key pilot scorer (BQ=64 for 4H / BQ=32 for 8H, BK=64, 49,664 B SMEM)
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool USE_LDSM = false>
 __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -2692,7 +2785,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel_cutlass
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, USE_LDSM>(
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -2803,7 +2896,7 @@ __global__ void dsa_prefill_pilot_thresh_kernel_cutlass(
 }
 
 // Stage B: Persistent-K Native FP8 TC Scorer + 4-Lane Subgroup Compaction (49,664 B SMEM -> 2 CTAs/SM!)
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool USE_LDSM = false>
 __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -2921,7 +3014,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel_cut
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, USE_LDSM>(
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -3430,7 +3523,7 @@ __global__ void dsa_prefill_certify_reg_512_k(
 //   - Aliases existing 48 MiB g_dsa_pf.cand_buf as float dense_scores[512][stride] (<= 24 MiB, 0 new RAM!)
 //   - Eliminates ALL compaction atomics, eq_keys writes, 4-pass global radix reads, and dummy repair launches!
 // ============================================================================
-template <bool USE_NATIVE_FP8, int DSA_H = 4>
+template <bool USE_NATIVE_FP8, int DSA_H = 4, bool USE_LDSM = false>
 __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
@@ -3543,7 +3636,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel_cutlass
         __syncthreads();
 
         float tot[N_TILES][4];
-        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES>(
+        dsa_warp_score_16xN<USE_NATIVE_FP8, DSA_H, N_TILES, USE_LDSM>(
             s_Q, s_K + (cur << 13), wq * 16, wk * K_WARP_COLS, g, r, w_reg, tot);
 
         const float* sc_cur = s_ksc + (cur << 6);
@@ -6891,6 +6984,12 @@ void ensure_dsa_prefill_arena() {
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<false, 4>));
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 8>));
     set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<false, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<true, 4, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<true, 4, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 4, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<true, 8, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<true, 8, true>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 8, true>));
 
     g_dsa_pf.ready = true;
 }
@@ -7033,6 +7132,7 @@ void launch_dsa_indexer_score_topk_prefill(
     ensure_dsa_prefill_arena();
 
     const bool is_8h = (dsa_n_heads == 8);
+    const bool use_ldsm = (af(AF_DSA_LDSM) != 0);
     const int bq = is_8h ? 32 : 64;
     const int bq_mask = ~(bq - 1);
 
@@ -7068,7 +7168,10 @@ void launch_dsa_indexer_score_topk_prefill(
             if (k_parts < 1) k_parts = 1;
             dim3 bgrid(n_qtiles, k_parts);
             if (is_8h) {
-                if (use_native_fp8) {
+                if (use_native_fp8 && use_ldsm) {
+                    dsa_prefill_dense_score_kernel_cutlass<true, 8, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                } else if (use_native_fp8) {
                     dsa_prefill_dense_score_kernel_cutlass<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 } else {
@@ -7076,7 +7179,10 @@ void launch_dsa_indexer_score_topk_prefill(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 }
             } else {
-                if (use_native_fp8) {
+                if (use_native_fp8 && use_ldsm) {
+                    dsa_prefill_dense_score_kernel_cutlass<true, 4, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                        q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
+                } else if (use_native_fp8) {
                     dsa_prefill_dense_score_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 } else {
@@ -7132,7 +7238,10 @@ void launch_dsa_indexer_score_topk_prefill(
             int actual_parts = (s_tiles + tiles_per_part - 1) / tiles_per_part;
             dim3 pgrid(n_qtiles, actual_parts);
             if (is_8h) {
-                if (use_native_fp8) {
+                if (use_native_fp8 && use_ldsm) {
+                    dsa_prefill_pilot_score_kernel_cutlass<true, 8, true><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                } else if (use_native_fp8) {
                     dsa_prefill_pilot_score_kernel_cutlass<true, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 } else {
@@ -7140,7 +7249,10 @@ void launch_dsa_indexer_score_topk_prefill(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 }
             } else {
-                if (use_native_fp8) {
+                if (use_native_fp8 && use_ldsm) {
+                    dsa_prefill_pilot_score_kernel_cutlass<true, 4, true><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                        q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
+                } else if (use_native_fp8) {
                     dsa_prefill_pilot_score_kernel_cutlass<true, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 } else {
@@ -7162,7 +7274,12 @@ void launch_dsa_indexer_score_topk_prefill(
         if (k_parts < 1) k_parts = 1;
         dim3 bgrid(n_qtiles, k_parts);
         if (is_8h) {
-            if (use_native_fp8) {
+            if (use_native_fp8 && use_ldsm) {
+                dsa_prefill_persist_compact_kernel_cutlass<true, 8, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
+                    g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
+                    tb, sp, topk, k_parts, page_table);
+            } else if (use_native_fp8) {
                 dsa_prefill_persist_compact_kernel_cutlass<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
@@ -7174,7 +7291,12 @@ void launch_dsa_indexer_score_topk_prefill(
                     tb, sp, topk, k_parts, page_table);
             }
         } else {
-            if (use_native_fp8) {
+            if (use_native_fp8 && use_ldsm) {
+                dsa_prefill_persist_compact_kernel_cutlass<true, 4, true><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
+                    g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
+                    tb, sp, topk, k_parts, page_table);
+            } else if (use_native_fp8) {
                 dsa_prefill_persist_compact_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,

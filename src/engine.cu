@@ -1103,7 +1103,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     set_gdp_wy_persist_default(dense_prefill_mx8_mask_ != 0 || moe_qmma_flag != 0);
     // Round 16: DSA dense scores + register radix is independent of n_heads, so FITQ2 TP=4 (dsa_heads=8, attn H8) gets it too.
     // The H16 attention v2 selected by the same flag is only reachable for n_heads == 16 (TP=2).
-    set_smqa_fitq2_r13_opt(weights_.lm_head.mode == WeightQuantMode::FITQ2 && (tp_.world() == 2 || tp_.world() == 4));
+    set_smqa_fitq2_r13_opt((weights_.lm_head.mode == WeightQuantMode::FITQ2 || weights_.cfg.is_nano()) && (tp_.world() == 2 || tp_.world() == 4));
     // Round 8 (Astra #5): Enable dense score + 3-pass register radix DSA on Nano (H=4, 2.32-2.73x faster @ 4K-12K, exact parity!).
     set_dsa_dense_fast_override(!is_flash_tp ? 1 : -1);
     set_wide_residual_vec4_opt(tp_.world() >= 2 && env_bool("NC_FITQ2_WIDE_VEC4", true));
