@@ -1026,7 +1026,7 @@ def make_handler(
             path = self.path.split("?", 1)[0]
             if path.startswith("/v1/") and not self._check_auth():
                 return
-            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/tokenize", "/v1/tokenize"):
                 # before the body is read: a caller probing an endpoint (POST /internal/persist with no body) gets
                 # 404, where the JSON check answered 400. The unread body would be the next request on this
                 # keep-alive connection, so it closes
@@ -1055,6 +1055,18 @@ def make_handler(
                 self._send_json(400, {"error": "JSON body must be an object"})
                 return
 
+            if path in ("/tokenize", "/v1/tokenize"):
+                text = body.get("prompt")
+                if text is None:
+                    text = body.get("content")
+                if text is None:
+                    text = body.get("text", "")
+                if not isinstance(text, str):
+                    self._send_json(400, {"error": "prompt/content must be a string"})
+                    return
+                ids = tokenizer.encode_text(text)
+                self._send_json(200, {"tokens": ids, "count": len(ids)})
+                return
             if path == "/v1/chat/completions":
                 self._handle_chat(body)
             elif path == "/v1/messages":
