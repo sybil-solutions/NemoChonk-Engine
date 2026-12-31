@@ -721,7 +721,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.d_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc(sizeof(GdpRingLaneBatch)));
     // 7 SmqaLaneBatch slots: [0..3]=compact MTP d=0..3, [4]=Trunk verify, [5]=Graphed MTP catchup, [6]=B=1 MTP d=4.
     scratch_.d_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc(7ULL * sizeof(SmqaLaneBatch)));
-    scratch_.d_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc(5ULL * sizeof(DsaSharedPlan)));
+    scratch_.d_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc(6ULL * sizeof(DsaSharedPlan)));
 
     auto alloc_host = [&](size_t bytes) -> void* {
         void* p = nullptr;
@@ -749,7 +749,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.h_pin_gdp_lane_batch  = static_cast<GdpRingLaneBatch*>(alloc_host(sizeof(GdpRingLaneBatch)));
     new (scratch_.h_pin_gdp_lane_batch) GdpRingLaneBatch{};
     scratch_.h_pin_smqa_lane_batch = static_cast<SmqaLaneBatch*>(alloc_host(7ULL * sizeof(SmqaLaneBatch)));
-    scratch_.h_pin_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc_host(5ULL * sizeof(DsaSharedPlan)));
+    scratch_.h_pin_dsa_shared_plan = static_cast<DsaSharedPlan*>(alloc_host(6ULL * sizeof(DsaSharedPlan)));
 
     // Round 9 W1B: Pre-allocated per-slot MTP/prev_chunk hidden buffers + 36 MiB private PrefillCursor wide_streams
     // + 17.72 MiB persistent Vision embedding slab (eliminates ALL hot-path admission cudaMalloc stalls!)
@@ -11799,6 +11799,13 @@ struct NanoTuneParams {
     float  conf_k3_b8        = -1.0f;
     int    conf_max_r        = 16;    // R8: max packed verify rows when confidence gating redistributes rows
     int    conf_log_stats    = 0;     // R8: 1=append per-step d=0 confidence stats to /tmp/nc_r8_conf.tsv
+    int    b1_seq_stop       = 1;     // Wave 9B: 1=exact sequential K=1..5 stopping rule at B=1 (TV=0 & greedy exact!)
+    int    b1_seq_greedy     = 1;     // Wave 9B: allow b1_seq_stop on greedy T=0.0 too (0 bit_diffs!)
+    float  b1_seq_k2         = 0.89f; // Wave 9B: cum_p >= b1_seq_k2 -> continue to d=1 (K>=2)
+    float  b1_seq_k3         = 0.78f; // Wave 9B: cum_p >= b1_seq_k3 -> continue to d=2 (K>=3)
+    float  b1_seq_k4         = 0.68f; // Wave 9B: cum_p >= b1_seq_k4 -> continue to d=3 (K>=4)
+    float  b1_seq_k5         = 0.58f; // Wave 9B: cum_p >= b1_seq_k5 -> continue to d=4 (K=5)
+    int    b1_alloc_max_k    = 3;     // Wave 9B: max K in allocate_multi_stream_depths_v3 at B=1 (3..5)
     // Round 9 hot-reloadable controls:
     int    graph_main_prio   = 0;     // R9 (Opus #2): 0=legacy(-5), -4..-1=3-level main prio (W1=-5, main, W2=0)
     int    graph_moe_chain_hi = 0;    // R9 (Opus #2): 1=promote dedup/router/topk to -5 with W1
@@ -11952,6 +11959,13 @@ static NanoTuneParams& get_nano_tune(bool force_check = false) {
                     else if (k == "conf_k3_b8")        p.conf_k3_b8 = static_cast<float>(std::atof(v.c_str()));
                     else if (k == "conf_max_r")        p.conf_max_r = std::max(8, std::min(32, std::atoi(v.c_str())));
                     else if (k == "conf_log_stats")    p.conf_log_stats = (std::atoi(v.c_str()) != 0) ? 1 : 0;
+                    else if (k == "b1_seq_stop")       p.b1_seq_stop = (std::atoi(v.c_str()) != 0) ? 1 : 0;
+                    else if (k == "b1_seq_greedy")     p.b1_seq_greedy = (std::atoi(v.c_str()) != 0) ? 1 : 0;
+                    else if (k == "b1_seq_k2")         p.b1_seq_k2 = static_cast<float>(std::atof(v.c_str()));
+                    else if (k == "b1_seq_k3")         p.b1_seq_k3 = static_cast<float>(std::atof(v.c_str()));
+                    else if (k == "b1_seq_k4")         p.b1_seq_k4 = static_cast<float>(std::atof(v.c_str()));
+                    else if (k == "b1_seq_k5")         p.b1_seq_k5 = static_cast<float>(std::atof(v.c_str()));
+                    else if (k == "b1_alloc_max_k")    p.b1_alloc_max_k = std::max(1, std::min(5, std::atoi(v.c_str())));
                     else if (k == "graph_main_prio")   p.graph_main_prio = std::max(-5, std::min(0, std::atoi(v.c_str())));
                     else if (k == "graph_moe_chain_hi") p.graph_moe_chain_hi = (std::atoi(v.c_str()) != 0) ? 1 : 0;
                     else if (k == "conf_k2_solo_b4")   p.conf_k2_solo_b4 = static_cast<float>(std::atof(v.c_str()));
@@ -12087,9 +12101,10 @@ void allocate_multi_stream_depths_v3(
     // Round 5: Separate adaptive B=1 ceiling (4) from nominal MTP_STEPS=3 with ZERO mid-chain sync tax!
     // Exact R=4->5 cliff (+2.4 ms dense/MoE step on top of e_uniq + 4th MTP step = ~5.2 ms total) ensures
     // K=4 fires ONLY on genuinely high-survival stretches (sw_ema[3] > 0.36, e.g. greedy/structured code).
+    const NanoTuneParams& nt_k = get_nano_tune(false);
     const int k_hi = is_flash_tp
         ? ((B == 1) ? std::min(4, env_v5_pre_k4 ? std::max(max_k, 4) : max_k) : std::min(3, max_k))
-        : std::min(3, max_k);
+        : ((B == 1) ? std::min(std::max(3, nt_k.b1_alloc_max_k), max_k) : std::min(3, max_k));
     const bool use_v5_shape = is_flash_tp && env_v5_shape_alloc && (B >= 1 && B <= 4);
     static const bool env_allow_k0 = []() {
         const char* e = std::getenv("NC_ALLOW_K0");
@@ -12185,7 +12200,8 @@ void allocate_multi_stream_depths_v3(
             double mtp_ms = 0.42 + 0.07 * static_cast<double>(B_d);
             double head_ms = 0.0;
             if (pca_d) {
-                int chunks = (B_d + 3) / 4;
+                // Wave 7: 1-pass FP16-TC PCA shortlist handles B_d=9..16 in 1 pass (~0.58 ms vs 4 chunks)
+                int chunks = (B_d >= 9 && pca_rank == 256) ? 2 : ((B_d + 3) / 4);
                 double base = (pca_rank >= 128) ? nt.pca_base : 0.10;
                 double rerank = (pca_k <= 2048) ? nt.pca_rerank_2k : nt.pca_rerank_4k;
                 head_ms = static_cast<double>(chunks) * base + rerank * (0.75 + 0.25 * static_cast<double>(B_d));
@@ -13170,7 +13186,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
     const int num_slots = static_cast<int>(slots_.size());
     const bool is_flash_tp_srv = weights_.cfg.is_flash() && tp_.active();
-    const int max_mtp_k = std::min(is_flash_tp_srv ? 4 : 3, std::max(0, weights_.rt.mtp_steps));
+    const int max_mtp_k = std::min(is_flash_tp_srv ? 4 : 5, std::max(0, weights_.rt.mtp_steps));
     std::vector<std::unique_ptr<ActiveSession>> active(num_slots);
     uint64_t lru_clock = 1;
 
@@ -15287,7 +15303,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const int r8_max_cap = r8_force_k1 ? 1
                              : ((r8_is_ent_mode && r8_eff_k2 < 0.0f && r8_eff_k3 < 0.0f) ? 1
                                 : ((r8_is_ent_mode && r8_eff_k3 < 0.0f) ? 2 : 3));
-        const bool r8_conf_active = (!is_flash_tp_srv && nt.conf_gate_mode != 0 && can_use_pca &&
+        const bool b1_seq_active = (!is_flash_tp_srv && B == 1 && nt.b1_seq_stop != 0 && can_use_pca &&
+                                    !any_tool_header_step && max_mtp_k >= 2 && !used_copy_draft[0] &&
+                                    depth_in[0].mtp_synced && !active[dec_slots[0]]->close_think_next &&
+                                    depth_in[0].kv_headroom >= 1 &&
+                                    (use_stochastic_spec[0] || nt.b1_seq_greedy != 0));
+        int b1_seq_cap = b1_seq_active ? std::min({5, max_mtp_k, depth_in[0].kv_headroom}) : 0;
+        const bool r8_conf_active = (!is_flash_tp_srv && !b1_seq_active && nt.conf_gate_mode != 0 && can_use_pca &&
                                      !any_tool_header_step && max_mtp_k >= 1);
         const bool r8_expand_mode = (nt.conf_gate_mode == 1 || nt.conf_gate_mode == 2 || nt.conf_gate_mode == 4);
         std::vector<int>  r8_kv_cap(B, 0);
@@ -15320,6 +15342,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (r8_lane_ok[b]) {
                     k_need = std::max(k_need, r8_kv_cap[b]);
                 }
+                if (b1_seq_active && b == 0) {
+                    k_need = std::max(k_need, b1_seq_cap);
+                }
                 const int mtp_km_all = std::max(1, k_need);
                 int need_tokens = pos_before[b] + k_need + 2;
                 // Cover both verify start (pos_before) and MTP/catch-up start (mtp_base_pos) boundaries.
@@ -15334,6 +15359,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (minimal_ok) {
                         // Reduced reservation succeeded: fail closed to legacy for fused multi.
                         if (can_v7_fused_multi) can_v7_fused_multi = false;
+                        if (b == 0 && b1_seq_active) b1_seq_cap = std::min(b1_seq_cap, used_k[0]);
                     } else {
                         used_k[b] = 0;
                         gpu_drafted_k[b] = 0;
@@ -15342,6 +15368,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         if (can_v7_fused_multi) can_v7_fused_multi = false;
                         r8_kv_cap[b] = 0;
                         r8_lane_ok[b] = false;
+                        if (b == 0) b1_seq_cap = 0;
                     }
                 }
             }
@@ -15989,7 +16016,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
 
             // Round 8/9: Per-lane entropy/p_max confidence-gated draft depth (TV=0 exact, KV-cap safe!).
-            if (r8_conf_active && r8_expand_mode) {
+            if (b1_seq_active && b1_seq_cap >= 1) {
+                used_k[0] = b1_seq_cap;
+                gpu_drafted_k[0] = b1_seq_cap;
+                lane_k_sparse[0] = b1_seq_cap;
+                any_spec = true;
+                any_sparse_draft = true;
+                max_gpu_draft_k = b1_seq_cap;
+            } else if (r8_conf_active && r8_expand_mode) {
                 max_gpu_draft_k = 0;
                 for (int b = 0; b < B; ++b) {
                     if (r8_lane_ok[b] && r8_kv_cap[b] >= 1) {
@@ -16019,11 +16053,15 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             bool prev_ran_flash_dist = false;
             std::vector<SpecLane> draft_lanes;
 
+            float b1_seq_cum_p = 1.0f;
             for (int d = 0; d < max_gpu_draft_k; ++d) {
                 active_b.clear();
                 draft_lanes.clear();
-                int32_t* h_map_d = scratch_.h_pin_map + d * stride_map;
-                int32_t* d_map_d = scratch_.d_idx_map + d * stride_map;
+                const int map_slot  = (d == 4) ? Scratchpad::MTP_D4_MAP_SLOT  : d;
+                const int smqa_slot = (d == 4) ? Scratchpad::SMQA_MTP_D4_SLOT : d;
+                const int dsa_slot  = (d == 4) ? 5 : d;
+                int32_t* h_map_d = scratch_.h_pin_map + map_slot * stride_map;
+                int32_t* d_map_d = scratch_.d_idx_map + map_slot * stride_map;
                 DraftLaneDesc* h_dd_d = scratch_.h_pin_draft_descs + d * num_slots;
                 DraftLaneDesc* d_dd_d = scratch_.d_draft_descs + d * num_slots;
 
@@ -16072,8 +16110,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 // Round 2 Step 2.1: Per-depth B_d head dispatch!
                 const bool use_pca_d = can_use_pca && (B_d <= env_pca_max_b || !has_mxfp4_draft);
                 const bool want_stop_gate = (d == 0 && env_stop_gate_pmax > 0.0f && max_gpu_draft_k >= 2 && use_pca_d);
+                const bool want_b1_seq_stats  = (b1_seq_active && b1_seq_cap >= 2 && (d + 1 < b1_seq_cap) && use_pca_d);
                 const bool want_r8_conf_stats = (d == 0 && r8_conf_active && use_pca_d &&
                                                  (!r8_force_k1 || nt.conf_log_stats != 0));
+                const bool want_draft_stats   = want_r8_conf_stats || want_b1_seq_stats;
                 const int head_mode = use_pca_d ? 0 : (has_mxfp4_draft ? 1 : 2);
 
                 int max_valid_mtp = 0;
@@ -16090,7 +16130,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     (B_d == 1 || moe_small_dedup_warmed_);
 
                 if (can_mtp_graph) {
-                    SmqaLaneBatch& msb = scratch_.h_pin_smqa_lane_batch[d];
+                    SmqaLaneBatch& msb = scratch_.h_pin_smqa_lane_batch[smqa_slot];
                     msb.num_lanes  = B_d;
                     msb.max_rows   = 1;
                     msb.total_rows = B_d;
@@ -16108,11 +16148,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                     int mtp_sids[SmqaLaneBatch::MAX_LANES];
                     for (int ai = 0; ai < B_d; ++ai) mtp_sids[ai] = draft_lanes[ai].slot_id;
-                    NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_smqa_lane_batch + d, &msb,
+                    NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_smqa_lane_batch + smqa_slot, &msb,
                                                   sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, main_stream_));
                     if (long_ctx_mtp) {
-                        build_dsa_shared_plan(msb, mtp_sids, weights_.cfg.dsa_topk, scratch_.h_pin_dsa_shared_plan[d]);
-                        NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_dsa_shared_plan + d, &scratch_.h_pin_dsa_shared_plan[d],
+                        build_dsa_shared_plan(msb, mtp_sids, weights_.cfg.dsa_topk, scratch_.h_pin_dsa_shared_plan[dsa_slot]);
+                        NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_dsa_shared_plan + dsa_slot, &scratch_.h_pin_dsa_shared_plan[dsa_slot],
                                                       sizeof(DsaSharedPlan), cudaMemcpyHostToDevice, main_stream_));
                     }
 
@@ -16134,7 +16174,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     const int md_m24tc = is_flash_tp_srv ? 0 : nt.sb_m24_tc;
                     const int md_sbex4 = is_flash_tp_srv ? 0 : nt.sb_exc4;
                     uint64_t mkey = (static_cast<uint64_t>(md_sbex4 & 1) << 53) |
-                                    (static_cast<uint64_t>(want_r8_conf_stats ? 1 : 0) << 52) |
+                                    (static_cast<uint64_t>(want_draft_stats ? 1 : 0) << 52) |
                                     (static_cast<uint64_t>(md_p12 & 3) << 50) |
                                     (static_cast<uint64_t>(md_w2sx & 1) << 49) |
                                     (static_cast<uint64_t>(md_sh32 & 1) << 48) |
@@ -16182,7 +16222,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         cudaGraph_t graph = nullptr;
                         NC_CUDA_CHECK(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal));
                         launch_gather_draft_tokens(scratch_.d_verify_window, d_map_d, scratch_.d_tokens, B_d, main_stream_);
-                        emit_mtp_dev_kernels(B_d, long_ctx_mtp, scratch_.d_smqa_lane_batch + d, scratch_.d_dsa_shared_plan + d);
+                        emit_mtp_dev_kernels(B_d, long_ctx_mtp, scratch_.d_smqa_lane_batch + smqa_slot, scratch_.d_dsa_shared_plan + dsa_slot);
                         if (head_mode == 0) {
                             launch_pca_draft_batched(
                                 scratch_.mtp_hidden, B_d,
@@ -16190,7 +16230,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 d_dd_d, env_pca_k,
                                 scratch_.pca_h_proj, scratch_.pca_short_ids, scratch_.pca_short_logits,
                                 scratch_.draft_arena, scratch_.d_verify_window, main_stream_,
-                                want_r8_conf_stats ? scratch_.d_draft_stats : nullptr);
+                                want_draft_stats ? scratch_.d_draft_stats : nullptr);
                         } else if (head_mode == 1) {
                             launch_linear_f32_out(scratch_.mtp_hidden, weights_.lm_head_draft,
                                                   scratch_.logits_f32, B_d, main_stream_);
@@ -16307,6 +16347,24 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 // Round 8 (Opus #1): Graph-preserving per-lane entropy/p_max confidence gate (TV = 0 exact!).
                 // NEVER reads log_q_sampled or sampled token id — only pre-sample p_max, entropy, top12_gap!
+                if (want_b1_seq_stats && B_d == 1) {
+                    NC_CUDA_CHECK(cudaMemcpyAsync(
+                        scratch_.h_pin_draft_stats, scratch_.d_draft_stats,
+                        sizeof(DraftRowStats), cudaMemcpyDeviceToHost, main_stream_));
+                    NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                    float pm = std::max(0.0f, std::min(1.0f, scratch_.h_pin_draft_stats[0].p_max));
+                    b1_seq_cum_p *= pm;
+                    float thr = (d == 0) ? nt.b1_seq_k2 :
+                                (d == 1) ? nt.b1_seq_k3 :
+                                (d == 2) ? nt.b1_seq_k4 : nt.b1_seq_k5;
+                    if (thr < 0.0f || b1_seq_cum_p < thr) {
+                        used_k[0] = d + 1;
+                        lane_k_sparse[0] = d + 1;
+                        gpu_drafted_k[0] = d + 1;
+                        max_gpu_draft_k = d + 1;
+                        break;
+                    }
+                }
                 if (want_r8_conf_stats && B_d > 0) {
                     NC_CUDA_CHECK(cudaMemcpyAsync(
                         scratch_.h_pin_draft_stats, scratch_.d_draft_stats,

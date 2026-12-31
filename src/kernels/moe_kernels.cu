@@ -228,13 +228,13 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
     int t = blockIdx.x;
     if (t >= T) return;
 
-    __shared__ float s_scores[512];
-    __shared__ float s_best_val[4];
-    __shared__ int32_t s_best_idx[4];
+    // Wave 9A.4a: 224-byte double-buffered SMEM (eliminated 2 KiB s_scores[512] + WAR hazard -> max occupancy, 0 bit_diffs!)
+    __shared__ float s_best_val[2][4];
+    __shared__ float s_best_sc[2][4];
+    __shared__ int32_t s_best_idx[2][4];
     __shared__ int32_t s_ids[16];
     __shared__ float s_wts[16];
 
-    // Prefetch router_bias before PDL wait (overlaps with bf16_p12_dual tail!)
     float rb[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -242,30 +242,34 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
         rb[i] = (e < num_experts) ? router_bias[e] : 0.0f;
     }
     if constexpr (USE_PDL) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
     }
 
     const float* row = logits + static_cast<int64_t>(t) * num_experts;
-    float k_reg[4];
+    float k_reg[4], sc_reg[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int e = threadIdx.x + i * 128;
         if (e < num_experts) {
             float lg = row[e];
             float sc = sigmoidf_fast(lg);
-            s_scores[e] = sc;
-            k_reg[i] = (bias_in_logit_space ? lg : sc) + rb[i];
+            sc_reg[i] = sc;
+            k_reg[i]  = (bias_in_logit_space ? lg : sc) + rb[i];
         } else {
-            k_reg[i] = -FLT_MAX;
+            sc_reg[i] = 0.0f;
+            k_reg[i]  = -FLT_MAX;
         }
     }
-    __syncthreads();
 
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
 
     for (int k = 0; k < top_k; ++k) {
+        const int buf = k & 1;
         float best_v = -FLT_MAX;
+        float best_s = 0.0f;
         int32_t best_i = 0x7FFFFFFF;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -274,6 +278,7 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
                 float kv = k_reg[i];
                 if (kv > best_v || (kv == best_v && e < best_i)) {
                     best_v = kv;
+                    best_s = sc_reg[i];
                     best_i = e;
                 }
             }
@@ -281,27 +286,31 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            float os = __shfl_xor_sync(0xffffffffu, best_s, off);
             int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
             if (ov > best_v || (ov == best_v && oi < best_i)) {
                 best_v = ov;
+                best_s = os;
                 best_i = oi;
             }
         }
         if (lane == 0) {
-            s_best_val[warp] = best_v;
-            s_best_idx[warp] = best_i;
+            s_best_val[buf][warp] = best_v;
+            s_best_sc[buf][warp]  = best_s;
+            s_best_idx[buf][warp] = best_i;
         }
         __syncthreads();
 
-        // Every thread computes identical global argmax from 4 SMEM entries -> halves barriers (21->11), 0 bit_diffs!
-        float bv = s_best_val[0];
-        int32_t bi = s_best_idx[0];
+        float bv = s_best_val[buf][0];
+        float bs = s_best_sc[buf][0];
+        int32_t bi = s_best_idx[buf][0];
         #pragma unroll
         for (int w = 1; w < 4; ++w) {
-            float wv = s_best_val[w];
-            int32_t wi = s_best_idx[w];
+            float wv = s_best_val[buf][w];
+            int32_t wi = s_best_idx[buf][w];
             if (wv > bv || (wv == bv && wi < bi)) {
                 bv = wv;
+                bs = s_best_sc[buf][w];
                 bi = wi;
             }
         }
@@ -315,7 +324,7 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
                 s_wts[k] = 0.0f;
             } else {
                 s_ids[k] = bi;
-                s_wts[k] = isfinite(s_scores[bi]) ? s_scores[bi] : 0.0f;
+                s_wts[k] = isfinite(bs) ? bs : 0.0f;
             }
         }
     }

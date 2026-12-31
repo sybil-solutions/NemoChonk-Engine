@@ -1687,7 +1687,7 @@ __global__ void gemv_bf16_tc_smalln_kernel_cutlass(
 // Round 8 W1B: 128B-Coalesced Double-Buffered 1-Barrier MXFP8 TC GEMV v2 (M = 5..32, BN = 32 or 64)
 //   - Preserves 100% 128B-burst coalescing through s_W (sustains 248 GB/s DRAM roof on GB10!)
 //   - Adds M_TILES=2 (M=17..32) dual-tile weight reuse + BN=64 (2x s_A reuse) + PTX 9.0 BF16x2 rebase!
-template <int M_TILES, int BN, bool REBASE, bool ACCUM, bool F32_OUT>
+template <int M_TILES, int BN, bool REBASE, bool ACCUM, bool F32_OUT, int M_CAP = M_TILES * 16>
 __global__ void gemv_mxfp8_tc_v2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W_data,
@@ -1709,7 +1709,8 @@ __global__ void gemv_mxfp8_tc_v2_kernel_cutlass(
     const int n_base = blockIdx.x * BN;
     if (n_base >= N) return;
 
-    __shared__ __nv_bfloat16 s_A[2][M_MAX][136];
+    static_assert(M_CAP >= 4 && M_CAP <= M_MAX, "M_CAP must be in [4, M_MAX]");
+    __shared__ __nv_bfloat16 s_A[2][M_CAP][136];
     __shared__ uint8_t       s_W[2][BN][144];
     __shared__ uint32_t      s_S[2][8][BN + 1];
 
@@ -1722,7 +1723,7 @@ __global__ void gemv_mxfp8_tc_v2_kernel_cutlass(
     const int num_blocks_k = K >> 5;
     // 8 consecutive threads read 128 contiguous bytes (8 uint4s) of ONE weight row!
     // 16 consecutive threads read 256 contiguous bytes (16 uint4s = 128 BF16) of ONE X row!
-    constexpr int A_U4_TOT = M_MAX * 16;
+    constexpr int A_U4_TOT = M_CAP * 16;
     constexpr int W_U4_TOT = BN * 8;
     constexpr int A_PER_T  = (A_U4_TOT + THREADS - 1) / THREADS;
     constexpr int W_PER_T  = W_U4_TOT / THREADS; // Always 2!
@@ -1892,16 +1893,19 @@ __global__ void gemv_mxfp8_tc_v2_kernel_cutlass(
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     const int mb = mt * 16;
-                    uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t     ]);
-                    uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t     ]);
-                    uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t +  8]);
-                    uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t +  8]);
+                    constexpr bool full_lo = (M_TILES == 1 && M_CAP >= 8);
+                    const bool ok0 = full_lo ? true : (mb + g < M_CAP);
+                    const bool ok1 = (M_CAP > 8) ? (mb + g + 8 < M_CAP) : false;
+                    uint32_t a0_lo = ok0 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t     ]) : 0u;
+                    uint32_t a1_lo = ok1 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t     ]) : 0u;
+                    uint32_t a2_lo = ok0 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t +  8]) : 0u;
+                    uint32_t a3_lo = ok1 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t +  8]) : 0u;
                     mma_m16n8k16_bf16(d0[mt], d1[mt], d2[mt], d3[mt], a0_lo, a1_lo, a2_lo, a3_lo, b0_lo, b1_lo);
 
-                    uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t + 16]);
-                    uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t + 16]);
-                    uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t + 24]);
-                    uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t + 24]);
+                    uint32_t a0_hi = ok0 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t + 16]) : 0u;
+                    uint32_t a1_hi = ok1 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t + 16]) : 0u;
+                    uint32_t a2_hi = ok0 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g    ][kb + 2 * t + 24]) : 0u;
+                    uint32_t a3_hi = ok1 ? *reinterpret_cast<const uint32_t*>(&s_A[cur][mb + g + 8][kb + 2 * t + 24]) : 0u;
                     mma_m16n8k16_bf16(d0[mt], d1[mt], d2[mt], d3[mt], a0_hi, a1_hi, a2_hi, a3_hi, b0_hi, b1_hi);
                 }
             }
@@ -4858,6 +4862,10 @@ void dispatch_mxfp8_tc(
                 if (ex4)      launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true,  true>,  g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
                 else if (sc4) launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true,  false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
                 else          launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, false, false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+            } else if (M <= 8) {
+                if (ex4)      launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 8, 4, false, true,  true>,  g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else if (sc4) launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 8, 4, false, true,  false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else          launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 8, 4, false, false, false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
             } else if (M <= 16) {
                 if (ex4)      launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true,  true>,  g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
                 else if (sc4) launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true,  false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
@@ -4890,8 +4898,13 @@ void dispatch_mxfp8_tc(
         } else {
             int g = (W.N + 31) / 32;
             const bool pdl = use_nano_pdl();
-            if (use_rebase) launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true,  ACCUM, F32_OUT>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
-            else            launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, false, ACCUM, F32_OUT>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
+            if (M <= 8) {
+                if (use_rebase) launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true,  ACCUM, F32_OUT, 8>,  g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
+                else            launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, false, ACCUM, F32_OUT, 8>,  g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
+            } else {
+                if (use_rebase) launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true,  ACCUM, F32_OUT, 16>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
+                else            launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, false, ACCUM, F32_OUT, 16>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
+            }
         }
     } else {
         if (use_bn64) {
@@ -5603,6 +5616,10 @@ bool launch_linear_mx8_sb_relu2(
     } else if (M <= 4) {
         gemv_mxfp8_sb_ln_sc_k<4, false, false, 2, true><<<g, 128, 0, stream>>>(
             X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
+    } else if (M <= 8) {
+        if (ex4)      gemv_mxfp8_tc_v2_sb_ln_k<1, false, 8, 4, true, true,  true><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
+        else if (sc4) gemv_mxfp8_tc_v2_sb_ln_k<1, false, 8, 4, true, true,  false><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
+        else          gemv_mxfp8_tc_v2_sb_ln_k<1, false, 8, 4, true, false, false><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
     } else if (M <= 16) {
         if (ex4)      gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, true, true,  true><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
         else if (sc4) gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, true, true,  false><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
@@ -6680,6 +6697,134 @@ int launch_test_wave7_p12_bn16(cudaStream_t stream) {
     cudaFree(dYg0); cudaFree(dYg1); cudaFree(dYd0); cudaFree(dYd1); cudaFree(dYu0); cudaFree(dYu1);
     cudaFree(dWgt); cudaFree(dWgm); cudaFree(dWdt); cudaFree(dWdm); cudaFree(dWut); cudaFree(dWum);
     return diffs;
+}
+
+
+int launch_test_wave9_mxfp8_mcap_bf16_sk(cudaStream_t stream) {
+    int errs = 0;
+    uint32_t rng = 0x9A080001u;
+    auto rf = [&]() { rng = rng * 1664525u + 1013904223u; return (static_cast<float>(rng & 0xFFFFu) / 32768.0f - 1.0f) * 0.4f; };
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+
+    // 1. tc_v2 M_CAP=8 vs M_CAP=16 (0 bit_diffs!) on 4-matrix rotating cold DRAM [3072, 4096] (50.3 MB total > 24MB L2!)
+    {
+        constexpr int N = 3072, K = 4096, NB = K / 32, ROTS = 4;
+        std::vector<uint8_t> hw(size_t(N) * K), hs(size_t(N) * NB);
+        for (auto& b : hw) { __nv_fp8_e4m3 f(rf()); b = f.__x; }
+        for (auto& b : hs) b = static_cast<uint8_t>(124 + (rng & 3u));
+        std::vector<__nv_bfloat16> hx(16ULL * K);
+        for (auto& v : hx) v = __float2bfloat16(rf());
+
+        uint8_t *dw[ROTS], *ds[ROTS]; __nv_bfloat16 *dx, *dy0, *dy1;
+        for (int r = 0; r < ROTS; ++r) {
+            NC_CUDA_CHECK(cudaMalloc(&dw[r], hw.size())); NC_CUDA_CHECK(cudaMalloc(&ds[r], hs.size()));
+            cudaMemcpy(dw[r], hw.data(), hw.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(ds[r], hs.data(), hs.size(), cudaMemcpyHostToDevice);
+        }
+        NC_CUDA_CHECK(cudaMalloc(&dx, hx.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dy0, 16ULL * N * 2)); NC_CUDA_CHECK(cudaMalloc(&dy1, 16ULL * N * 2));
+        cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+
+        for (int M : {4, 6, 8}) {
+            int g = N / 32;
+            gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false, 16><<<g, 128, 0, stream>>>(dx, dw[0], ds[0], dy0, M, N, K);
+            gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false,  8><<<g, 128, 0, stream>>>(dx, dw[0], ds[0], dy1, M, N, K);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<uint16_t> h0(M * N), h1(M * N);
+            cudaMemcpy(h0.data(), dy0, h0.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), dy1, h1.size() * 2, cudaMemcpyDeviceToHost);
+            int ld = 0;
+            for (size_t i = 0; i < h0.size(); ++i) if (h0[i] != h1[i]) ++ld;
+            errs += ld;
+
+            const int IT = 80;
+            auto bm = [&](int cap) -> float {
+                for (int i = 0; i < 8; ++i) {
+                    int r = i & (ROTS - 1);
+                    if (cap == 8) gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false, 8><<<g, 128, 0, stream>>>(dx, dw[r], ds[r], dy1, M, N, K);
+                    else          gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false, 16><<<g, 128, 0, stream>>>(dx, dw[r], ds[r], dy1, M, N, K);
+                }
+                cudaEventRecord(e0, stream);
+                for (int i = 0; i < IT; ++i) {
+                    int r = i & (ROTS - 1);
+                    if (cap == 8) gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false, 8><<<g, 128, 0, stream>>>(dx, dw[r], ds[r], dy1, M, N, K);
+                    else          gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false, 16><<<g, 128, 0, stream>>>(dx, dw[r], ds[r], dy1, M, N, K);
+                }
+                cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+                float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+                return ms * 1000.0f / IT;
+            };
+            float t16 = bm(16), t8 = bm(8);
+            std::printf("  [76A cold-DRAM tc_v2 [3072,4096] M=%d] cap16=%.1f (%.0f GB/s) vs cap8=%.1f us (%.0f GB/s, %.2fx) | diffs=%d\n",
+                        M, t16, 12976.1f / t16, t8, 12976.1f / t8, t16 / t8, ld);
+        }
+        for (int r = 0; r < ROTS; ++r) { cudaFree(dw[r]); cudaFree(ds[r]); }
+        cudaFree(dx); cudaFree(dy0); cudaFree(dy1);
+    }
+
+    // 2. sb_ln production SC4=true, EXC4=false: cap16(LB4) vs cap8(LB5) vs cap8(LB4) on [18432, 3072] (56.6 MB cold DRAM!)
+    {
+        constexpr int N = 18432, K = 3072, NB = K / 32;
+        std::vector<uint8_t> hw(size_t(N) * K), hs(size_t(N) * NB);
+        for (auto& b : hw) { __nv_fp8_e4m3 f(rf()); b = f.__x; }
+        for (int n = 0; n < N; ++n) {
+            for (int b = 0; b < NB; ++b) { rng = rng * 1664525u + 1013904223u; hs[size_t(n) * NB + b] = static_cast<uint8_t>(122 + (rng & 1u)); }
+        }
+        std::vector<__nv_bfloat16> hx(8ULL * K);
+        for (auto& v : hx) v = __float2bfloat16(rf());
+
+        LinearWeight W{}; W.N = N; W.K = K; W.mode = WeightQuantMode::MXFP8; W.mx8_rebase_ok = true;
+        NC_CUDA_CHECK(cudaMalloc(&W.data, hw.size())); NC_CUDA_CHECK(cudaMalloc(&W.scale, hs.size()));
+        NC_CUDA_CHECK(cudaMalloc(&W.mx8_sb_tiles, mx8_sb3072_tiles_bytes(N)));
+        NC_CUDA_CHECK(cudaMalloc(&W.mx8_sb_meta,  mx8_sb3072_meta_bytes(N)));
+        cudaMemcpy(W.data, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(W.scale, hs.data(), hs.size(), cudaMemcpyHostToDevice);
+        launch_build_mx8_sb3072(W, W.mx8_sb_tiles, W.mx8_sb_meta, stream);
+
+        __nv_bfloat16 *dx, *dy0, *dy1;
+        NC_CUDA_CHECK(cudaMalloc(&dx, hx.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dy0, 8ULL * N * 2)); NC_CUDA_CHECK(cudaMalloc(&dy1, 8ULL * N * 2));
+        cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+        const auto* sbt = static_cast<const SbTileK128*>(W.mx8_sb_tiles);
+        const auto* wd  = static_cast<const uint8_t*>(W.data);
+        int g = N / 32;
+        for (int M : {6, 8}) {
+            gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy0, M, N, 16.0f, 1.0f/16.0f);
+            gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 5, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy1, M, N, 16.0f, 1.0f/16.0f);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<uint16_t> h0(M * N), h1(M * N);
+            cudaMemcpy(h0.data(), dy0, h0.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), dy1, h1.size() * 2, cudaMemcpyDeviceToHost);
+            int ld = 0;
+            for (size_t i = 0; i < h0.size(); ++i) if (h0[i] != h1[i]) ++ld;
+            errs += ld;
+            const int IT = 60;
+            auto bm = [&](int mode) -> float {
+                for (int i = 0; i < 8; ++i) {
+                    if (mode == 0)      gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy1, M, N, 16.0f, 1.0f/16.0f);
+                    else if (mode == 1) gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 5, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy1, M, N, 16.0f, 1.0f/16.0f);
+                    else                gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 4, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy1, M, N, 16.0f, 1.0f/16.0f);
+                }
+                cudaEventRecord(e0, stream);
+                for (int i = 0; i < IT; ++i) {
+                    if (mode == 0)      gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy1, M, N, 16.0f, 1.0f/16.0f);
+                    else if (mode == 1) gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 5, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy1, M, N, 16.0f, 1.0f/16.0f);
+                    else                gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 4, false, true, false><<<g, 128, 0, stream>>>(dx, sbt, W.mx8_sb_meta, wd, W.scale, dy1, M, N, 16.0f, 1.0f/16.0f);
+                }
+                cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+                float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+                return ms * 1000.0f / IT;
+            };
+            float t16 = bm(0), t85 = bm(1), t84 = bm(2);
+            std::printf("  [76A cold-DRAM sb_ln [18432,3072] M=%d] cap16(LB4)=%.1f (%.0f) | cap8(LB5)=%.1f (%.0f, %.2fx) | cap8(LB4)=%.1f (%.0f, %.2fx) | diffs=%d\n",
+                        M, t16, 51904.5f/t16, t85, 51904.5f/t85, t16/t85, t84, 51904.5f/t84, t16/t84, ld);
+        }
+        cudaFree(W.data); cudaFree(W.scale); cudaFree(W.mx8_sb_tiles); cudaFree(W.mx8_sb_meta);
+        cudaFree(dx); cudaFree(dy0); cudaFree(dy1);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return errs;
 }
 
 } // namespace nc

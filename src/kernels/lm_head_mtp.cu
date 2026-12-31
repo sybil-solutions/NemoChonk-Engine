@@ -2218,11 +2218,33 @@ __global__ void pca_finalize_sparse_draft_kernel_cutlass(
     int32_t argmax_id = s_fidx[0];
 
     if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) {
-        if (tid == 0) {
-            d_verify_window[d.out_win_idx] = argmax_id;
-            if (out_stats != nullptr) {
-                out_stats[b] = DraftRowStats{1.0f, 1.0f, 0.0f, 0.0f, 1};
+        if (out_stats != nullptr) {
+            // Wave 9B.2: Compute exact shortlist T=1.0 softmax p_max & entropy for greedy B=1 sequential stopping!
+            float lZ = 0.0f, lH = 0.0f;
+            for (int i = tid; i < K_short; i += 256) {
+                float dl = lgt[i] - gmax;
+                if (dl > -30.0f) {
+                    float e = expf(dl);
+                    lZ += e;
+                    lH -= e * dl;
+                }
             }
+            for (int off = 16; off > 0; off >>= 1) {
+                lZ += __shfl_xor_sync(0xffffffffu, lZ, off);
+                lH += __shfl_xor_sync(0xffffffffu, lH, off);
+            }
+            if (lane == 0) { s_fval[warp] = lZ; s_dval[warp] = static_cast<double>(lH); }
+            __syncthreads();
+            if (tid == 0) {
+                d_verify_window[d.out_win_idx] = argmax_id;
+                float Z = 0.0f, Hnum = 0.0f;
+                for (int w = 0; w < 8; ++w) { Z += s_fval[w]; Hnum += static_cast<float>(s_dval[w]); }
+                float pm = (Z > 0.0f) ? (1.0f / Z) : 1.0f;
+                float ent = (Z > 0.0f) ? (logf(Z) + Hnum / Z) : 0.0f;
+                out_stats[b] = DraftRowStats{pm, pm, 0.0f, fmaxf(0.0f, ent), 1};
+            }
+        } else if (tid == 0) {
+            d_verify_window[d.out_win_idx] = argmax_id;
         }
         return;
     }

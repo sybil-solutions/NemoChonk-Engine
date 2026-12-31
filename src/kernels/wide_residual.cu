@@ -676,6 +676,30 @@ __global__ void clamped_relu2_kernel_cutlass(
     out[idx] = __float2bfloat16(r * r);
 }
 
+// Wave 9A.4b: Vectorized uint4 (8xBF16 = 16-byte) clamped_relu2 (0 bit_diffs vs scalar!)
+__global__ void clamped_relu2_vec8_kernel_cutlass(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_u4,
+    float clamp_scale,
+    float inv_clamp_scale)
+{
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= num_u4) return;
+    uint4 xv = reinterpret_cast<const uint4*>(x)[idx];
+    const __nv_bfloat16* px = reinterpret_cast<const __nv_bfloat16*>(&xv);
+    uint4 ov;
+    __nv_bfloat16* po = reinterpret_cast<__nv_bfloat16*>(&ov);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float v = __bfloat162float(px[i]);
+        float clamped = clamp_scale * tanhf(v * inv_clamp_scale);
+        float r = fmaxf(0.0f, clamped);
+        po[i] = __float2bfloat16(r * r);
+    }
+    reinterpret_cast<uint4*>(out)[idx] = ov;
+}
+
 // Round 3 Bet 1B Producer Fusion #1: Fused ClampedReLU2 -> exact BF16 round -> E4M3 + 128x4 UE8M0 scales!
 // Preserves exact unfused BF16 rounding point before amax/E4M3 quantization and zero-fills padded scale rows!
 __global__ void clamped_relu2_to_mxfp8_lt_kernel_cutlass(
@@ -1430,9 +1454,16 @@ void launch_clamped_relu2(
 {
     if (numel <= 0) return;
     int threads = 256;
-    int blocks = static_cast<int>((numel + threads - 1) / threads);
-    clamped_relu2_kernel_cutlass<<<blocks, threads, 0, stream>>>(
-        x, out, numel, clamp_scale, 1.0f / clamp_scale);
+    if ((numel & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        int64_t n4 = numel >> 3;
+        int blocks = static_cast<int>((n4 + threads - 1) / threads);
+        clamped_relu2_vec8_kernel_cutlass<<<blocks, threads, 0, stream>>>(
+            x, out, n4, clamp_scale, 1.0f / clamp_scale);
+    } else {
+        int blocks = static_cast<int>((numel + threads - 1) / threads);
+        clamped_relu2_kernel_cutlass<<<blocks, threads, 0, stream>>>(
+            x, out, numel, clamp_scale, 1.0f / clamp_scale);
+    }
 }
 
 // Round 3 Opus #1 diagnostic: count live union columns & per-row nonzeros after clamped_relu2
@@ -1894,6 +1925,42 @@ int launch_test_wave8_wide_u4_nano(cudaStream_t stream) {
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(dw0); cudaFree(dw1); cudaFree(du); cudaFree(de); cudaFree(dn1); cudaFree(dn2);
     cudaFree(dl); cudaFree(o1a); cudaFree(o1b); cudaFree(o2a); cudaFree(o2b);
+    return diffs;
+}
+
+
+int launch_test_wave9_relu2_vec8(cudaStream_t stream) {
+    int diffs = 0;
+    constexpr int64_t N = 10240LL * 4096;
+    std::vector<__nv_bfloat16> hx(4096 * 64);
+    uint32_t rng = 0x9A4B0001u;
+    for (auto& v : hx) { rng = rng * 1664525u + 1013904223u; v = __float2bfloat16((static_cast<float>(rng & 0xFFFFu) / 32768.0f - 1.0f) * 20.0f); }
+    __nv_bfloat16 *dx, *do0, *do1;
+    NC_CUDA_CHECK(cudaMalloc(&dx, hx.size() * 2));
+    NC_CUDA_CHECK(cudaMalloc(&do0, hx.size() * 2));
+    NC_CUDA_CHECK(cudaMalloc(&do1, hx.size() * 2));
+    cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+    int64_t n = static_cast<int64_t>(hx.size());
+    clamped_relu2_kernel_cutlass<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(dx, do0, n, 16.0f, 1.0f / 16.0f);
+    clamped_relu2_vec8_kernel_cutlass<<<static_cast<int>((n / 8 + 255) / 256), 256, 0, stream>>>(dx, do1, n / 8, 16.0f, 1.0f / 16.0f);
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<uint16_t> h0(n), h1(n);
+    cudaMemcpy(h0.data(), do0, n * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h1.data(), do1, n * 2, cudaMemcpyDeviceToHost);
+    for (int64_t i = 0; i < n; ++i) if (h0[i] != h1[i]) ++diffs;
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventRecord(e0, stream);
+    for (int i = 0; i < 100; ++i) clamped_relu2_kernel_cutlass<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(dx, do0, n, 16.0f, 1.0f / 16.0f);
+    cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+    float m0 = 0.0f; cudaEventElapsedTime(&m0, e0, e1);
+    cudaEventRecord(e0, stream);
+    for (int i = 0; i < 100; ++i) clamped_relu2_vec8_kernel_cutlass<<<static_cast<int>((n / 8 + 255) / 256), 256, 0, stream>>>(dx, do1, n / 8, 16.0f, 1.0f / 16.0f);
+    cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+    float m1 = 0.0f; cudaEventElapsedTime(&m1, e0, e1);
+    std::printf("  [76C clamped_relu2_vec8] scalar=%.1f us vs vec8=%.1f us (%.2fx) | diffs=%d\n", m0 * 10.0f, m1 * 10.0f, m0 / m1, diffs);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dx); cudaFree(do0); cudaFree(do1);
+    (void)N;
     return diffs;
 }
 

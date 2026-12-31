@@ -15873,6 +15873,15 @@ int main(int argc, char** argv) {
             int d75a = launch_test_wave8_wide_u4_nano(stream);
             check_pass("75A: WideNorm uint4 D=3072 all 6 combos parity (0 bit_diffs)", d75a == 0, d75a, "bit_diffs");
         }
+        {
+            std::printf("\n[Suite 76] Wave 9A: MXFP8 M_CAP=4/8 (5-7 CTAs/SM), BF16 TC Split-K, 176B TopK & vec8 ReLU2\n");
+            int d76ab = launch_test_wave9_mxfp8_mcap_bf16_sk(stream);
+            check_pass("76A/B: MXFP8 M_CAP=4/8 (0 bit_diffs) & BF16 TC Split-K parity", d76ab == 0, d76ab, "errs");
+            int d76c = launch_test_wave9_relu2_vec8(stream);
+            check_pass("76C: uint4 vec8 clamped_relu2 parity (0 bit_diffs)", d76c == 0, d76c, "bit_diffs");
+            int d76d = launch_test_wave9_gdp_split_nano(stream);
+            check_pass("76D: Split-V GDP decode B=1 (48/96 CTAs) parity (0 bit_diffs)", d76d == 0, d76d, "bit_diffs");
+        }
     }
 
     cublasLtDestroy(lt);
