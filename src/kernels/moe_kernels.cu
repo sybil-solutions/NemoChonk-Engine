@@ -6896,7 +6896,15 @@ void dispatch_moe_prefill_v4_impl(
 
     g_cbuf.ensure(total_slots, n_cohorts);
 
-    const int small_max = qmma_mode ? 0 : MOE_SMALL_MAX_M;
+    static const int env_moe_pf_small_max = []() {
+        const char* e = std::getenv("NC_MOE_PF_SMALL_MAX");
+        return e ? std::atoi(e) : -1;
+    }();
+    // Track A BF16-TC kernels already handle arbitrary m_cnt >= 1 (active_frags = (m_cnt+15)>>4).
+    // Skipping w1_small_dev at T >= 256 eliminates ~206ms on 16K prefill with zero accuracy loss!
+    const int small_max = (env_moe_pf_small_max >= 0)
+        ? env_moe_pf_small_max
+        : (qmma_mode ? 0 : ((T >= 256) ? 0 : MOE_SMALL_MAX_M));
     const bool fast_glue = use_moe_pf_fast_glue();
     if (fast_glue) {
         moe_prefill_bucket_hist_k<<<48, 256, 0, stream>>>(topk_ids, total_slots, E, g_cbuf.d_hist);
@@ -7186,9 +7194,9 @@ void dispatch_moe_prefill_v4_impl(
                 x_latent, gather_idx_scratch, x_grouped_scratch, total_slots, L);
         }
 
-        // Run small-count experts (<=8) FIRST so inter_scratch is 100% free for the TC cohort loop!
+        // Run small-count experts (<=small_max) FIRST so inter_scratch is 100% free for the TC cohort loop!
         const int max_small = std::min(E, total_slots);
-        {
+        if (small_max > 0) {
             constexpr int WARPS_S = 4;
             // Compact small-W1 grid (gridDim.y <= 32) avoids launching 229,376 empty CTAs per layer at T=4K/8K!
             const int small_gy = (T >= 1024) ? std::min(max_small, 32) : max_small;

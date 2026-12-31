@@ -5503,7 +5503,18 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     }
     const bool do_read2     = (read2_logit != nullptr && norm2_weight != nullptr && out2_owned != nullptr);
     const int mw            = rdma_macro_world(ch.world);
-    const int macro_rows    = mw * 128;
+    static const bool env_wide_q256 = []() {
+        const char* e = std::getenv("NC_RDMA_WIDE_Q256");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    // On TP=2 with D<=4096 (e.g. Nano D=3072 -> 256*3072*2 = 1.5 MiB <= 2 MiB slot), widen non-owned
+    // wide RS+AG macros from q_rows=128 to q_rows=256 to halve micro-launches and double RDMA burst size!
+    const bool use_q256     = env_wide_q256 && (ch.world == 2) && !do_read2 &&
+                              (out1_owned == nullptr) && (split_event == nullptr) &&
+                              (256ULL * static_cast<size_t>(D) * sizeof(__nv_bfloat16) <= static_cast<size_t>(ch.cap));
+    const int q_full        = use_q256 ? 256 : 128;
+    const int pack_grid     = (ch.world == 2) ? 48 : 32;
+    const int macro_rows    = mw * q_full;
     const int pair_rows     = 2 * macro_rows;
     const int n_full_macros = T / macro_rows;
     const int rem_rows      = T % macro_rows;
@@ -5553,43 +5564,43 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     int row_off   = 0;
     int owned_off = 0;
 
-    // Phase 1: Continuous sliding-window 2-in-flight pairs of 512-row macros (128 owned rows/macro)
+    // Phase 1: Continuous sliding-window 2-in-flight pairs of macros (q_full owned rows/macro)
     if (n_pairs > 0) {
-        const uint32_t q_bytes = 128u * static_cast<uint32_t>(D) * static_cast<uint32_t>(sizeof(__nv_bfloat16));
+        const uint32_t q_bytes = static_cast<uint32_t>(q_full) * static_cast<uint32_t>(D) * static_cast<uint32_t>(sizeof(__nv_bfloat16));
         const int dual_rail    = (ch.num_rails >= 2 && q_bytes >= ch.dual_rail_bytes) ? 1 : 0;
 
-        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in_partial, 0,          128, T, D, 0u, 1);
-        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in_partial, macro_rows, 128, T, D, 1u, 1);
+        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, in_partial, 0,          q_full, T, D, 0u, 1);
+        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, in_partial, macro_rows, q_full, T, D, 1u, 1);
 
         for (int p = 0; p < n_pairs; ++p) {
             const uint32_t boff = static_cast<uint32_t>(p * 4);
             const bool is_last  = (p + 1 == n_pairs);
             const int r0 = p * pair_rows;
             const int r1 = r0 + macro_rows;
-            const int o0 = p * 256;
-            const int o1 = o0 + 128;
+            const int o0 = p * (2 * q_full);
+            const int o1 = o0 + q_full;
 
             rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 0u, dual_rail);
-            launch_reduce_wide(r0, o0, 128, boff + 0u, boff + 2u, 1);
+            launch_reduce_wide(r0, o0, q_full, boff + 0u, boff + 2u, 1);
 
             rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 1u, dual_rail);
-            launch_reduce_wide(r1, o1, 128, boff + 1u, boff + 3u, is_last ? 0 : 1);
+            launch_reduce_wide(r1, o1, q_full, boff + 1u, boff + 3u, is_last ? 0 : 1);
 
             rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 2u, dual_rail);
-            rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, out1_normed, r0, 128, T, D, boff + 2u, -1);
+            rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, out1_normed, r0, q_full, T, D, boff + 2u, -1);
 
             if (!is_last) {
                 const int nxt_r0 = r0 + pair_rows;
                 rdma_pipe_wait_tx_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 4u);
-                rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in_partial, nxt_r0, 128, T, D, boff + 4u, 1);
+                rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, in_partial, nxt_r0, q_full, T, D, boff + 4u, 1);
             } else {
                 // Final-pair epilogue barrier: post final AG1 only after UNPACK_AG0 completes!
                 rdma_pipe_post_ag_only_kernel_cutlass<<<1, 32, 0, stream>>>(ch, q_bytes, boff + 3u);
             }
 
             rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 3u, dual_rail);
-            rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(
-                ch, out1_normed, r1, 128, T, D, boff + 3u, is_last ? static_cast<int>(boff + 3u) : -1);
+            rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(
+                ch, out1_normed, r1, q_full, T, D, boff + 3u, is_last ? static_cast<int>(boff + 3u) : -1);
 
             if (split_event != nullptr && split_after_pairs > 0 && (static_cast<size_t>(p + 1) == split_after_pairs)) {
                 cudaEventRecord(split_event, stream);
@@ -5598,44 +5609,44 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
             if (!is_last) {
                 const int nxt_r1 = r0 + pair_rows + macro_rows;
                 rdma_pipe_wait_tx_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, boff + 5u);
-                rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in_partial, nxt_r1, 128, T, D, boff + 5u, 1);
+                rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, in_partial, nxt_r1, q_full, T, D, boff + 5u, 1);
             }
         }
         row_off   = n_pairs * pair_rows;
-        owned_off = n_pairs * 256;
+        owned_off = n_pairs * (2 * q_full);
     }
 
-    // Phase 2: Optional single odd macro (128 owned rows)
+    // Phase 2: Optional single odd macro (q_full owned rows)
     uint64_t prev_tx_delta = (n_pairs > 0) ? 4ULL : 0ULL;
     if (has_odd) {
-        const uint32_t q_bytes = 128u * static_cast<uint32_t>(D) * static_cast<uint32_t>(sizeof(__nv_bfloat16));
+        const uint32_t q_bytes = static_cast<uint32_t>(q_full) * static_cast<uint32_t>(D) * static_cast<uint32_t>(sizeof(__nv_bfloat16));
         const int dual_rail    = (ch.num_rails >= 2 && q_bytes >= ch.dual_rail_bytes) ? 1 : 0;
         if (prev_tx_delta > 0ULL && ch.rs_tx_done[0] != nullptr) {
             rdma_pipe_wait_tx_delta_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 0u, prev_tx_delta);
         }
         const int sig_tx = (q_tail > 0) ? 1 : 0;
-        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in_partial, row_off, 128, T, D, 0u, sig_tx);
+        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, in_partial, row_off, q_full, T, D, 0u, sig_tx);
         rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 0u, dual_rail);
-        launch_reduce_wide(row_off, owned_off, 128, 0u, 1u, 1);
+        launch_reduce_wide(row_off, owned_off, q_full, 0u, 1u, 1);
         rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 1u, dual_rail);
-        rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, out1_normed, row_off, 128, T, D, 1u, 1);
+        rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, out1_normed, row_off, q_full, T, D, 1u, 1);
         row_off   += macro_rows;
-        owned_off += 128;
+        owned_off += q_full;
         prev_tx_delta = (q_tail > 0) ? 2ULL : 0ULL;
     }
 
-    // Phase 3: Optional variable-quarter tail macro (q_tail = ceil((T % 512) / 4) <= 128 rows, max 3 dummy rows)
+    // Phase 3: Optional variable-quarter tail macro (q_tail <= q_full rows, max 3 dummy rows)
     if (q_tail > 0) {
         const uint32_t q_bytes = static_cast<uint32_t>(q_tail) * static_cast<uint32_t>(D) * static_cast<uint32_t>(sizeof(__nv_bfloat16));
         const int dual_rail    = (ch.num_rails >= 2 && q_bytes >= ch.dual_rail_bytes) ? 1 : 0;
         if (prev_tx_delta > 0ULL && ch.rs_tx_done[0] != nullptr) {
             rdma_pipe_wait_tx_delta_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 0u, prev_tx_delta);
         }
-        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, in_partial, row_off, q_tail, T, D, 0u, 0);
+        rdma_pipe_pack_rs_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, in_partial, row_off, q_tail, T, D, 0u, 0);
         rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 0u, dual_rail);
         launch_reduce_wide(row_off, owned_off, q_tail, 0u, 1u, 1);
         rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 1u, dual_rail);
-        rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<32, 256, 0, stream>>>(ch, out1_normed, row_off, q_tail, T, D, 1u, 1);
+        rdma_pipe_unpack_ag_rows_nospin_kernel_cutlass<<<pack_grid, 256, 0, stream>>>(ch, out1_normed, row_off, q_tail, T, D, 1u, 1);
     }
 
     if (split_event != nullptr && !recorded_split) {

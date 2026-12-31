@@ -483,9 +483,44 @@ __global__ void clamped_relu2_kernel_cutlass(
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= numel) return;
     float v = __bfloat162float(x[idx]);
+    if (v <= 0.0f) {
+        out[idx] = __float2bfloat16(0.0f);
+        return;
+    }
     float clamped = clamp_scale * tanhf(v * inv_clamp_scale);
     float r = fmaxf(0.0f, clamped);
     out[idx] = __float2bfloat16(r * r);
+}
+
+__global__ void clamped_relu2_vec8_kernel_cutlass(
+    const uint4* __restrict__ x,
+    uint4* __restrict__ out,
+    int64_t num_vec8,
+    float clamp_scale,
+    float inv_clamp_scale)
+{
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= num_vec8) return;
+    uint4 xv = x[idx];
+    __nv_bfloat162* x2 = reinterpret_cast<__nv_bfloat162*>(&xv);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 f2 = __bfloat1622float2(x2[j]);
+        float r0 = 0.0f;
+        if (f2.x > 0.0f) {
+            float c0 = clamp_scale * tanhf(f2.x * inv_clamp_scale);
+            r0 = fmaxf(0.0f, c0);
+            r0 = r0 * r0;
+        }
+        float r1 = 0.0f;
+        if (f2.y > 0.0f) {
+            float c1 = clamp_scale * tanhf(f2.y * inv_clamp_scale);
+            r1 = fmaxf(0.0f, c1);
+            r1 = r1 * r1;
+        }
+        x2[j] = __floats2bfloat162_rn(r0, r1);
+    }
+    out[idx] = xv;
 }
 
 // Round 3 Bet 1B Producer Fusion #1: Fused ClampedReLU2 -> exact BF16 round -> E4M3 + 128x4 UE8M0 scales!
@@ -1212,10 +1247,22 @@ void launch_clamped_relu2(
     cudaStream_t stream)
 {
     if (numel <= 0) return;
+    const float inv_cs = 1.0f / clamp_scale;
+    if ((numel & 7) == 0 &&
+        (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u)) {
+        int64_t num_vec8 = numel >> 3;
+        int threads = 256;
+        int blocks = static_cast<int>((num_vec8 + threads - 1) / threads);
+        clamped_relu2_vec8_kernel_cutlass<<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(x),
+            reinterpret_cast<uint4*>(out),
+            num_vec8, clamp_scale, inv_cs);
+        return;
+    }
     int threads = 256;
     int blocks = static_cast<int>((numel + threads - 1) / threads);
     clamped_relu2_kernel_cutlass<<<blocks, threads, 0, stream>>>(
-        x, out, numel, clamp_scale, 1.0f / clamp_scale);
+        x, out, numel, clamp_scale, inv_cs);
 }
 
 // Round 3 Opus #1 diagnostic: count live union columns & per-row nonzeros after clamped_relu2
