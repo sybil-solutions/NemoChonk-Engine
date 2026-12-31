@@ -74,7 +74,7 @@ __device__ __forceinline__ bool last_head_block(int32_t* counter, int blocks, in
 }
 
 template <bool EARLY_WO>
-__global__ void __launch_bounds__(256) gdp_decode_fuse_bf16_kernel(GdpFuseBf16Args a) {
+__global__ void __launch_bounds__(256, 4) gdp_decode_fuse_bf16_kernel(GdpFuseBf16Args a) {
 #if __CUDA_ARCH__ >= 900
     if constexpr (EARLY_WO) cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -98,19 +98,46 @@ __global__ void __launch_bounds__(256) gdp_decode_fuse_bf16_kernel(GdpFuseBf16Ar
     __nv_bfloat16* ring_layer = batch.conv_ring[l] + static_cast<size_t>(a.layer) * conv_layer;
     const __nv_bfloat16* hist = ring_layer + static_cast<size_t>(cbuf) * slab;
 
-    int ch[PASSES];
-    float w[PASSES][4], h[PASSES][3];
-    #pragma unroll
-    for (int p = 0; p < PASSES; ++p) {
-        const int idx = p * 256 + tid;
-        if (idx >= CH) { ch[p] = -1; continue; }
-        const int c = channel_idx(idx, head, n_heads, v_tile * V_ROWS, V_ROWS);
-        ch[p] = c;
-        const uint2 wv = *reinterpret_cast<const uint2*>(a.conv_w + static_cast<int64_t>(c) * 4);
-        const float2 w01 = lo2(wv), w23 = hi2(wv);
-        w[p][0] = w01.x; w[p][1] = w01.y; w[p][2] = w23.x; w[p][3] = w23.y;
+    const bool fast_single = (T <= CHUNK);
+    if (fast_single) {
+        // Fast decode path (T <= 8): scalar w/h (zero register arrays -> <=64 regs, 4 CTAs/SM!)
+        // AND inline conv_ring update (eliminates redundant hist+qkvg re-reads in last_head_block!).
         #pragma unroll
-        for (int i = 0; i < 3; ++i) h[p][i] = __bfloat162float(hist[static_cast<size_t>(c) * 3 + i]);
+        for (int p = 0; p < PASSES; ++p) {
+            const int idx = p * 256 + tid;
+            if (idx >= CH) continue;
+            const int c = channel_idx(idx, head, n_heads, v_tile * V_ROWS, V_ROWS);
+            const uint2 wv = *reinterpret_cast<const uint2*>(a.conv_w + static_cast<int64_t>(c) * 4);
+            const float2 w01 = lo2(wv), w23 = hi2(wv);
+            const size_t at = static_cast<size_t>(c) * 3;
+            float h0 = __bfloat162float(hist[at]);
+            float h1 = __bfloat162float(hist[at + 1]);
+            float h2 = __bfloat162float(hist[at + 2]);
+            const __nv_bfloat16* in = a.qkvg + static_cast<int64_t>(row0) * a.stride + c;
+            const bool owns_conv = (idx >= QK) || (v_tile == 0);
+            #pragma unroll 1
+            for (int i = 0; i < T; ++i) {
+                float x = __bfloat162float(in[static_cast<int64_t>(i) * a.stride]);
+                float y = fmaf(h0, w01.x, fmaf(h1, w01.y, fmaf(h2, w23.x, x * w23.y)));
+                s_c[i][idx] = raw_bf16(siluf_fast(y));
+                h0 = h1;
+                h1 = h2;
+                h2 = x;
+                if (wr && owns_conv) {
+                    __nv_bfloat16* dst = ring_layer + static_cast<size_t>((cbuf + 1 + i) % SequenceState::GDP_RING_SLOTS) * slab + at;
+                    dst[0] = __float2bfloat16(h0);
+                    dst[1] = __float2bfloat16(h1);
+                    dst[2] = __float2bfloat16(h2);
+                }
+            }
+            if (!wr && owns_conv) {
+                __nv_bfloat16* dst = ring_layer + static_cast<size_t>(cbuf) * slab + at;
+                dst[0] = __float2bfloat16(h0);
+                dst[1] = __float2bfloat16(h1);
+                dst[2] = __float2bfloat16(h2);
+            }
+        }
+        __syncthreads();
     }
 
     constexpr float Q_SCALE = 0.08838834764831845f;
@@ -159,21 +186,37 @@ __global__ void __launch_bounds__(256) gdp_decode_fuse_bf16_kernel(GdpFuseBf16Ar
 
     for (int t0 = 0; t0 < T; t0 += CHUNK) {
         const int n = min(CHUNK, T - t0);
-        #pragma unroll
-        for (int p = 0; p < PASSES; ++p) {
-            if (ch[p] < 0) continue;
-            const __nv_bfloat16* in = a.qkvg + static_cast<int64_t>(row0 + t0) * a.stride + ch[p];
+        if (!fast_single) {
             #pragma unroll 1
-            for (int i = 0; i < n; ++i) {
-                float x = __bfloat162float(in[static_cast<int64_t>(i) * a.stride]);
-                float y = fmaf(h[p][0], w[p][0], fmaf(h[p][1], w[p][1], fmaf(h[p][2], w[p][2], x * w[p][3])));
-                s_c[i][p * 256 + tid] = raw_bf16(siluf_fast(y));
-                h[p][0] = h[p][1];
-                h[p][1] = h[p][2];
-                h[p][2] = x;
+            for (int p = 0; p < PASSES; ++p) {
+                const int idx = p * 256 + tid;
+                if (idx >= CH) continue;
+                const int c = channel_idx(idx, head, n_heads, v_tile * V_ROWS, V_ROWS);
+                const uint2 wv = *reinterpret_cast<const uint2*>(a.conv_w + static_cast<int64_t>(c) * 4);
+                const float2 w01 = lo2(wv), w23 = hi2(wv);
+                const size_t at = static_cast<size_t>(c) * 3;
+                float h0, h1, h2;
+                if (t0 == 0) {
+                    h0 = __bfloat162float(hist[at]);
+                    h1 = __bfloat162float(hist[at + 1]);
+                    h2 = __bfloat162float(hist[at + 2]);
+                } else {
+                    const __nv_bfloat16* in0 = a.qkvg + static_cast<int64_t>(row0 + t0) * a.stride + c;
+                    h0 = __bfloat162float(in0[static_cast<int64_t>(-3) * a.stride]);
+                    h1 = __bfloat162float(in0[static_cast<int64_t>(-2) * a.stride]);
+                    h2 = __bfloat162float(in0[static_cast<int64_t>(-1) * a.stride]);
+                }
+                const __nv_bfloat16* in = a.qkvg + static_cast<int64_t>(row0 + t0) * a.stride + c;
+                #pragma unroll 1
+                for (int i = 0; i < n; ++i) {
+                    float x = __bfloat162float(in[static_cast<int64_t>(i) * a.stride]);
+                    float y = fmaf(h0, w01.x, fmaf(h1, w01.y, fmaf(h2, w23.x, x * w23.y)));
+                    s_c[i][idx] = raw_bf16(siluf_fast(y));
+                    h0 = h1; h1 = h2; h2 = x;
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
 
         for (int i = 0; i < n; ++i) {
             const int t = t0 + i, r_abs = row0 + t;
@@ -268,31 +311,33 @@ __global__ void __launch_bounds__(256) gdp_decode_fuse_bf16_kernel(GdpFuseBf16Ar
         *s_ptr1 = st1;
     }
 
-    // Last of the 4 V-tiles of this single head: update conv_ring + run exact per-head gdp_gated_rmsnorm!
+    // Last of the 4 V-tiles of this single head: run exact per-head gdp_gated_rmsnorm!
     int32_t* cnt = a.arrive + l * n_heads + head;
     if (!last_head_block(cnt, TILES, s_last)) return;
 
-    #pragma unroll 1
-    for (int i = tid; i < HEAD_CH; i += 256) {
-        const int c = channel_idx(i, head, n_heads, 0, V_DIM);
-        const __nv_bfloat16* in = a.qkvg + static_cast<int64_t>(row0) * a.stride + c;
-        const size_t at = static_cast<size_t>(c) * 3;
-        float s0 = __bfloat162float(hist[at]), s1 = __bfloat162float(hist[at + 1]), s2 = __bfloat162float(hist[at + 2]);
+    if (!fast_single) {
         #pragma unroll 1
-        for (int t = wr ? 0 : max(0, T - 3); t < T; ++t) {
-            s0 = s1; s1 = s2; s2 = __bfloat162float(in[static_cast<int64_t>(t) * a.stride]);
-            if (wr) {
-                __nv_bfloat16* dst = ring_layer + static_cast<size_t>((cbuf + 1 + t) % SequenceState::GDP_RING_SLOTS) * slab + at;
+        for (int i = tid; i < HEAD_CH; i += 256) {
+            const int c = channel_idx(i, head, n_heads, 0, V_DIM);
+            const __nv_bfloat16* in = a.qkvg + static_cast<int64_t>(row0) * a.stride + c;
+            const size_t at = static_cast<size_t>(c) * 3;
+            float s0 = __bfloat162float(hist[at]), s1 = __bfloat162float(hist[at + 1]), s2 = __bfloat162float(hist[at + 2]);
+            #pragma unroll 1
+            for (int t = wr ? 0 : max(0, T - 3); t < T; ++t) {
+                s0 = s1; s1 = s2; s2 = __bfloat162float(in[static_cast<int64_t>(t) * a.stride]);
+                if (wr) {
+                    __nv_bfloat16* dst = ring_layer + static_cast<size_t>((cbuf + 1 + t) % SequenceState::GDP_RING_SLOTS) * slab + at;
+                    dst[0] = __float2bfloat16(s0);
+                    dst[1] = __float2bfloat16(s1);
+                    dst[2] = __float2bfloat16(s2);
+                }
+            }
+            if (!wr) {
+                __nv_bfloat16* dst = ring_layer + static_cast<size_t>(cbuf) * slab + at;
                 dst[0] = __float2bfloat16(s0);
                 dst[1] = __float2bfloat16(s1);
                 dst[2] = __float2bfloat16(s2);
             }
-        }
-        if (!wr) {
-            __nv_bfloat16* dst = ring_layer + static_cast<size_t>(cbuf) * slab + at;
-            dst[0] = __float2bfloat16(s0);
-            dst[1] = __float2bfloat16(s1);
-            dst[2] = __float2bfloat16(s2);
         }
     }
 
