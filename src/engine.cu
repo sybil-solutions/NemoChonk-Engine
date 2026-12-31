@@ -1149,8 +1149,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         rdma_l2pf_bytes_ = tp_.rdma_active() ? static_cast<uint32_t>(pf_kb * 1024) : 0u;
         const bool is_fitq2_tp24_pf = ((weights_.lm_head.mode == WeightQuantMode::FITQ2) || is_nano_tp) &&
                                       (rt.tp_world == 2 || rt.tp_world == 4) && tp_.rdma_active();
-        pf_plan_ctas_ = is_fitq2_tp24_pf ? 16 : 0;
-        pf_plan_kib_  = 4096;
+        pf_plan_ctas_ = is_fitq2_tp24_pf ? (is_nano_tp ? 24 : 16) : 0;
+        pf_plan_kib_  = is_nano_tp ? 6144 : 4096;
         if (const char* e = std::getenv("NC_PF_CTAS")) pf_plan_ctas_ = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("NC_PF_KB"))   pf_plan_kib_  = static_cast<uint32_t>(std::max(0, std::atoi(e)));
         if (is_flash_tp || is_nano_tp) {
@@ -8114,8 +8114,9 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         const char* e = std::getenv("NC_V6_ALLOW_K5");
         return e ? std::atoi(e) : -1;
     }();
-    const bool allow_k5 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
-                          ((tp_.world() == 2) || ((tp_.world() == 4) && (env_v6_allow_k5 != 0)));
+    const bool allow_k5 = ((weights_.lm_head.mode == WeightQuantMode::FITQ2) &&
+                           ((tp_.world() == 2) || ((tp_.world() == 4) && (env_v6_allow_k5 != 0)))) ||
+                          (weights_.cfg.is_nano() && (tp_.world() == 2) && (env_v6_allow_k5 != 0));
     const int max_k_g   = allow_k5 ? 5 : 4;
     const int max_r_g   = max_k_g + 1;
 
@@ -15357,7 +15358,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const char* e = std::getenv("NC_V7_MULTI_K4");
             return e ? std::atoi(e) : -1;
         }();
-        const bool fitq2_v6_k5_on = is_fitq2_tp2_dec || (is_fitq2_tp4_dec && (env_v6_allow_k5_dec != 0));
+        const bool fitq2_v6_k5_on = is_fitq2_tp2_dec || (is_fitq2_tp4_dec && (env_v6_allow_k5_dec != 0)) || (is_nano_tp_srv && (env_v6_allow_k5_dec != 0));
         const bool fitq2_v7_k4_on = (is_fitq2_tp2_dec && (env_v7_k4_dec != 0)) || (is_fitq2_tp4_dec && (env_v7_k4_dec > 0));
         // Round 9 P0 Fix (Astra §2): Compute R8/R9 confidence gate eligibility & max attainable cap BEFORE paged-KV reservation!
         // Ensures ensure_slot_kv_pages covers promoted K=2/3 (e.g. pos=253, alloc K=1 -> promoted K=3 needs page 1 for pos 256!)
@@ -15530,11 +15531,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }();
             static const float env_cond_c5 = [&]() {
                 const char* e = std::getenv("NC_V6_COND_C5");
-                return e ? static_cast<float>(std::atof(e)) : (is_fitq2_tp4_v6 ? 2.20f : 4.25f);
+                return e ? static_cast<float>(std::atof(e)) : (is_nano_tp2_v6 ? 1.45f : (is_fitq2_tp4_v6 ? 2.20f : 4.25f));
             }();
             static const float env_cond_q5 = [&]() {
                 const char* e = std::getenv("NC_V6_COND_Q5");
-                return e ? static_cast<float>(std::atof(e)) : (is_fitq2_tp4_v6 ? 0.76f : 0.74f);
+                return e ? static_cast<float>(std::atof(e)) : (is_nano_tp2_v6 ? 0.72f : (is_fitq2_tp4_v6 ? 0.76f : 0.74f));
             }();
 
             const int dsa_topk = weights_.cfg.dsa_topk;

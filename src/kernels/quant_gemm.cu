@@ -4575,6 +4575,9 @@ void dispatch_mxfp8_tc(
                 else if (sc4 && pdl)  launch_pdl_kernel(dim3(g), dim3(128), stream, gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true, false, true>, X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
                 else if (sc4)         gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true,  false><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
                 else                  gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, false, false><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
+            } else if (M <= 8 && sc4 && !ex4) {
+                if (pdl) launch_pdl_kernel(dim3(g), dim3(128), stream, gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 8, 5, false, true, false, true>, X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else     gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 8, 5, false, true, false, false><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
             } else if (M <= 16) {
                 if (ex4)              gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true,  true><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
                 else if (sc4 && pdl)  launch_pdl_kernel(dim3(g), dim3(128), stream, gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true, false, true>, X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
@@ -4678,6 +4681,12 @@ void warmup_quant_gemm_kernels() {
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, true,   4, 5, false, true, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, true,  16, 4, false, true, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<2, true,  32, 3, false, true, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 5, false, true, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 5, true,  true, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, true,   8, 5, false, true, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 5, false, true, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, false,  8, 5, true,  true, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, true,   8, 5, false, true, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, false,  4, 5, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, false,  4, 5, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -5315,6 +5324,9 @@ bool launch_linear_mx8_sb_relu2(
     } else if (M <= 4) {
         gemv_mxfp8_sb_ln_sc_k<4, false, false, 2, true><<<g, 128, 0, stream>>>(
             X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
+    } else if (M <= 8 && sc4 && !ex4) {
+        if (pdl) launch_pdl_kernel(dim3(g), dim3(128), stream, gemv_mxfp8_tc_v2_sb_ln_k<1, false, 8, 5, true, true, false, true>, X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
+        else     gemv_mxfp8_tc_v2_sb_ln_k<1, false, 8, 5, true, true, false, false><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
     } else if (M <= 16) {
         if (ex4)              gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, true, true,  true><<<g, 128, 0, stream>>>(X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
         else if (sc4 && pdl)  launch_pdl_kernel(dim3(g), dim3(128), stream, gemv_mxfp8_tc_v2_sb_ln_k<1, false, 16, 4, true, true, false, true>, X, wt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, clamp_scale, inv_cs);
