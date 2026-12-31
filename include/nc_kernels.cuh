@@ -1199,6 +1199,8 @@ int launch_test_wave2_mxfp8_bn16_ring_bench(cudaStream_t stream);
 int launch_test_wave5_af_smqa_prefill(cudaStream_t stream);
 int launch_test_wave5_dsa_khoist_h4(cudaStream_t stream);
 int launch_test_wave4_pca_xgrp16(cudaStream_t stream);
+void set_nano_pdl_override(int mode);
+int launch_test_wave6_sm121_pdl_graph(cudaStream_t stream);
 int launch_test_r9_sb_exc4_parity(cudaStream_t stream);
 int launch_test_r6_w1_2np_parity(cudaStream_t stream);
 int launch_test_r6_qmma_ind_a_parity(cudaStream_t stream);

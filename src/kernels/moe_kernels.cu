@@ -3605,6 +3605,9 @@ __global__ void f32_to_bf16_rmsnorm_256_k(
             o_row[d] = __float2bfloat16(v * inv_rms * __bfloat162float(weight[d]));
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Wave 2 Win B (Prefill): Fused vectorized uint4 top-10 combine + routed_norm RMSNorm (2 tokens/block, 192 thr, L=768)

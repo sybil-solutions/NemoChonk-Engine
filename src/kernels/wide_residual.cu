@@ -199,6 +199,9 @@ __global__ void wide_write_dual_read_rmsnorm_kernel_cutlass(
             out2_row[d] = __float2bfloat16(x2 * inv_rms2 * w2);
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Round 14 Bet 3: Vectorized uint2 (4xBF16 = 64-bit) 512-thread Wide-Residual Write + Dual Read + RMSNorm

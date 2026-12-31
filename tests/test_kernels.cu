@@ -15852,6 +15852,11 @@ int main(int argc, char** argv) {
             int d72e = launch_test_wave4_pca_xgrp16(stream);
             check_pass("72E: PCA-256 xgroup B_d=11,16 single-pass parity (0 bit_diffs)", d72e == 0, d72e, "bit_diffs");
         }
+        {
+            std::printf("\n[Suite 73] Wave 6: Blackwell SM121a PDL (Programmatic Dependent Launch + CUDA Graph UseNodePriority)\n");
+            int d73a = launch_test_wave6_sm121_pdl_graph(stream);
+            check_pass("73A: SM121a PDL 32-node CUDA Graph UseNodePriority parity (0 bit_diffs)", d73a == 0, d73a, "bit_diffs");
+        }
     }
 
     cublasLtDestroy(lt);

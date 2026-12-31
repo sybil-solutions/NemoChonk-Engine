@@ -4829,6 +4829,9 @@ __global__ __launch_bounds__(512, 2) void gdp_decode_fused_nano_lanes_dev_k(
         }
         if (t + 1 < T) __syncthreads();
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 
     if (!wr) {
         for (int lch = tid; lch < 704; lch += 512) {

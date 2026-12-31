@@ -24,6 +24,38 @@
 
 namespace nc {
 
+static int g_nano_pdl_ovr = -1;
+void set_nano_pdl_override(int mode) { g_nano_pdl_ovr = mode; }
+static bool use_nano_pdl() {
+    if (g_nano_pdl_ovr >= 0) return g_nano_pdl_ovr != 0;
+    static const bool v = []() {
+        const char* e = std::getenv("NC_NANO_PDL");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    return v;
+}
+
+template <typename KernelFn, typename... Args>
+static inline void launch_maybe_pdl(
+    KernelFn kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, bool pdl, Args... args)
+{
+    if (pdl) {
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream = stream;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        cudaLaunchKernelEx(&cfg, kernel, args...);
+    } else {
+        kernel<<<grid, block, smem, stream>>>(args...);
+    }
+}
+
 namespace {
 
 // Native Blackwell (SM120/SM121) 1-instruction FP4x2 -> float2 hardware decode!
@@ -1787,8 +1819,32 @@ __global__ void gemv_mxfp8_tc_v2_kernel_cutlass(
 
     uint4 r_a[A_PER_T], r_w[W_PER_T];
     uint2 r_sv;
-    prefetch_aw(0, r_a, r_w);
+    // Wave 6 SM121a PDL: prefetch first weight tile & scales from DRAM BEFORE syncing on producer's X!
+    #pragma unroll
+    for (int i = 0; i < W_PER_T; ++i) {
+        int idx   = tid + i * THREADS;
+        int wn    = idx >> 3;
+        int col8  = idx & 7;
+        int n_abs = n_base + wn;
+        r_w[i] = (n_abs < N && (col8 * 16) < K)
+            ? ld_cs_u4(reinterpret_cast<const uint4*>(W_data + static_cast<int64_t>(n_abs) * K) + col8)
+            : make_uint4(0u, 0u, 0u, 0u);
+    }
     prefetch_scales_super(0, r_sv);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+    #pragma unroll
+    for (int i = 0; i < A_PER_T; ++i) {
+        int idx = tid + i * THREADS;
+        if (idx < A_U4_TOT) {
+            int am    = idx >> 4;
+            int col16 = idx & 15;
+            r_a[i] = (am < M && (col16 * 8) < K)
+                ? ld_ca_u4(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(am) * K) + col16)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
     store_aw(0, r_a, r_w);
     store_scales_super(0, 0, r_sv);
     __syncthreads();
@@ -3492,6 +3548,9 @@ __global__ __launch_bounds__(128, MIN_BLK) void gemv_mxfp8_tc_v2_sb_ln_k(
 
     uint4 lo, nlo; uint2 hi, nhi; uint32_t sg, nsg;
     load_w(0, lo, hi, sg);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
     issue_a(0, 0);
     qg_cp_async_wait<0>();
     __syncthreads();
@@ -3605,6 +3664,9 @@ __global__ __launch_bounds__(128, MIN_BLK) void gemv_mxfp8_tc_v2_sb_ln_k(
             }
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Round 4.1 Stage B coalesced low-register pipelined scalar GEMV reading unified SbTileK128 SoA.
@@ -4487,18 +4549,20 @@ void dispatch_mxfp8_tc(
         if (use_mx8_sb_ln()) {
             const bool sc4 = use_mx8_sb_sc4();
             const bool ex4 = sc4 && use_mx8_sb_exc4();
+            const bool pdl = use_nano_pdl();
+            const SbTileK128* sbt = static_cast<const SbTileK128*>(W.mx8_sb_tiles);
             if (M <= 4 && use_mx8_sb_m24_tc()) {
-                if (ex4)      gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true,  true><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
-                else if (sc4) gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true,  false><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
-                else          gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, false, false><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
+                if (ex4)      launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true,  true>,  g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else if (sc4) launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, true,  false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else          launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 4, 5, false, false, false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
             } else if (M <= 16) {
-                if (ex4)      gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true,  true><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
-                else if (sc4) gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true,  false><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
-                else          gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, false, false><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
+                if (ex4)      launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true,  true>,  g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else if (sc4) launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, true,  false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else          launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, F32_OUT, 16, 4, false, false, false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
             } else {
-                if (ex4)      gemv_mxfp8_tc_v2_sb_ln_k<2, F32_OUT, 32, 3, false, true,  true><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
-                else if (sc4) gemv_mxfp8_tc_v2_sb_ln_k<2, F32_OUT, 32, 3, false, true,  false><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
-                else          gemv_mxfp8_tc_v2_sb_ln_k<2, F32_OUT, 32, 3, false, false, false><<<g, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, wd, W.scale, Y, M, W.N);
+                if (ex4)      launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<2, F32_OUT, 32, 3, false, true,  true>,  g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else if (sc4) launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<2, F32_OUT, 32, 3, false, true,  false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
+                else          launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<2, F32_OUT, 32, 3, false, false, false>, g, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd, W.scale, Y, M, W.N, 16.0f, 1.0f / 16.0f);
             }
         } else if (M <= 16) {
             gemv_mxfp8_tc_v2_sb_soa_kernel_cutlass<1, ACCUM, F32_OUT><<<g, 128, 0, stream>>>(
@@ -4522,8 +4586,9 @@ void dispatch_mxfp8_tc(
             else            gemv_mxfp8_tc_v2_kernel_cutlass<1, 16, false, ACCUM, F32_OUT><<<g, 64, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
         } else {
             int g = (W.N + 31) / 32;
-            if (use_rebase) gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true,  ACCUM, F32_OUT><<<g, 128, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
-            else            gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, false, ACCUM, F32_OUT><<<g, 128, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
+            const bool pdl = use_nano_pdl();
+            if (use_rebase) launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true,  ACCUM, F32_OUT>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
+            else            launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, false, ACCUM, F32_OUT>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
         }
     } else {
         if (use_bn64) {
@@ -4536,8 +4601,9 @@ void dispatch_mxfp8_tc(
             else            gemv_mxfp8_tc_v2_kernel_cutlass<2, 16, false, ACCUM, F32_OUT><<<g, 64, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
         } else {
             int g = (W.N + 31) / 32;
-            if (use_rebase) gemv_mxfp8_tc_v2_kernel_cutlass<2, 32, true,  ACCUM, F32_OUT><<<g, 128, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
-            else            gemv_mxfp8_tc_v2_kernel_cutlass<2, 32, false, ACCUM, F32_OUT><<<g, 128, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
+            const bool pdl = use_nano_pdl();
+            if (use_rebase) launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<2, 32, true,  ACCUM, F32_OUT>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
+            else            launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<2, 32, false, ACCUM, F32_OUT>, g, 128, 0, stream, pdl, X, wd, W.scale, Y, M, W.N, W.K);
         }
     }
 }
@@ -4716,18 +4782,18 @@ void launch_linear(
                 else                     gemv_mxfp8_kernel_cutlass<1, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
             } else if (M <= 4 && !is_flash_m34_tc && !is_nano_m34_tc) {
                 if (can_sb_sc && sb_ln && use_mx8_sb_m24_tc() && W.mx8_rebase_ok && env_mxfp8_rebase()) {
+                    const bool pdl = use_nano_pdl();
+                    const SbTileK128* sbt = static_cast<const SbTileK128*>(W.mx8_sb_tiles);
+                    const uint8_t* wd_fb = static_cast<const uint8_t*>(W.data);
                     if (use_mx8_sb_sc4() && use_mx8_sb_exc4()) {
-                        gemv_mxfp8_tc_v2_sb_ln_k<1, false, 4, 5, false, true, true><<<W.N / 32, 128, 0, stream>>>(
-                            X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta,
-                            static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N);
+                        launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, false, 4, 5, false, true, true>,
+                            W.N / 32, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd_fb, W.scale, static_cast<void*>(Y), M, W.N, 16.0f, 1.0f / 16.0f);
                     } else if (use_mx8_sb_sc4()) {
-                        gemv_mxfp8_tc_v2_sb_ln_k<1, false, 4, 5, false, true, false><<<W.N / 32, 128, 0, stream>>>(
-                            X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta,
-                            static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N);
+                        launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, false, 4, 5, false, true, false>,
+                            W.N / 32, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd_fb, W.scale, static_cast<void*>(Y), M, W.N, 16.0f, 1.0f / 16.0f);
                     } else {
-                        gemv_mxfp8_tc_v2_sb_ln_k<1, false, 4, 5, false, false, false><<<W.N / 32, 128, 0, stream>>>(
-                            X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta,
-                            static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N);
+                        launch_maybe_pdl(gemv_mxfp8_tc_v2_sb_ln_k<1, false, 4, 5, false, false, false>,
+                            W.N / 32, 128, 0, stream, pdl, X, sbt, W.mx8_sb_meta, wd_fb, W.scale, static_cast<void*>(Y), M, W.N, 16.0f, 1.0f / 16.0f);
                     }
                 } else if (can_sb_sc) {
                     if (sb_ln) gemv_mxfp8_sb_ln_sc_k<4, false, false, 2, false><<<W.N / 32, 128, 0, stream>>>(X, static_cast<const SbTileK128*>(W.mx8_sb_tiles), W.mx8_sb_meta, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N);
@@ -6103,6 +6169,69 @@ int launch_test_wave2_mxfp8_bn16_ring_bench(cudaStream_t stream) {
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(dx); cudaFree(dy);
     return 0;
+}
+
+
+int launch_test_wave6_sm121_pdl_graph(cudaStream_t stream) {
+    constexpr int M = 16, N = 3072, K = 1536, NB = K / 32;
+    int diffs = 0;
+    uint32_t rng = 0x73A00006u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.002f; };
+
+    std::vector<__nv_bfloat16> hx(size_t(M) * K);
+    std::vector<uint8_t> hw(size_t(N) * K), hsc(size_t(N) * NB);
+    for (auto& v : hx)  v = __float2bfloat16(rf());
+    for (auto& b : hw)  b = static_cast<uint8_t>(0x30 + (nx() % 32u));
+    for (auto& b : hsc) b = 125u;
+
+    __nv_bfloat16 *dx, *dtmp, *dy0, *dy1;
+    uint8_t *dw, *dsc;
+    NC_CUDA_CHECK(cudaMalloc(&dx, hx.size() * 2)); NC_CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dw, hw.size()));     NC_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dsc, hsc.size()));   NC_CUDA_CHECK(cudaMemcpy(dsc, hsc.data(), hsc.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMalloc(&dtmp, size_t(M) * N * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dy0,  size_t(M) * N * 2));
+    NC_CUDA_CHECK(cudaMalloc(&dy1,  size_t(M) * N * 2));
+
+    auto run_graph = [&](bool pdl, __nv_bfloat16* dy) {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        for (int i = 0; i < 32; ++i) {
+            const __nv_bfloat16* in_p = (i == 0) ? dx : ((i & 1) ? dtmp : dy);
+            __nv_bfloat16* out_p      = (i & 1) ? dy : dtmp;
+            launch_maybe_pdl(gemv_mxfp8_tc_v2_kernel_cutlass<1, 32, true, false, false>,
+                             N / 32, 128, 0, stream, pdl,
+                             in_p, dw, dsc, static_cast<void*>(out_p), M, N, K);
+        }
+        NC_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+        NC_CUDA_CHECK(cudaGraphInstantiate(&exec, g, cudaGraphInstantiateFlagUseNodePriority));
+        // Warmup + time 10 replays
+        for (int w = 0; w < 3; ++w) NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        cudaEvent_t e0, e1;
+        NC_CUDA_CHECK(cudaEventCreate(&e0)); NC_CUDA_CHECK(cudaEventCreate(&e1));
+        NC_CUDA_CHECK(cudaEventRecord(e0, stream));
+        for (int it = 0; it < 10; ++it) NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        NC_CUDA_CHECK(cudaEventRecord(e1, stream));
+        NC_CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.0f; NC_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaGraphExecDestroy(exec); cudaGraphDestroy(g);
+        return ms / 10.0f;
+    };
+
+    float ms0 = run_graph(false, dy0);
+    float ms1 = run_graph(true,  dy1);
+    std::vector<uint16_t> h0(size_t(M) * N), h1(size_t(M) * N);
+    NC_CUDA_CHECK(cudaMemcpy(h0.data(), dy0, h0.size() * 2, cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemcpy(h1.data(), dy1, h1.size() * 2, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < h0.size(); ++i) if (h0[i] != h1[i]) ++diffs;
+    std::printf("    [73A SM121a PDL 32-node Graph M=16] off=%.3f ms | pdl=%.3f ms (%.2fx, %+.3f ms)\n",
+                ms0, ms1, ms0 / std::max(ms1, 1e-4f), ms1 - ms0);
+
+    cudaFree(dx); cudaFree(dw); cudaFree(dsc); cudaFree(dtmp); cudaFree(dy0); cudaFree(dy1);
+    return diffs;
 }
 
 } // namespace nc
