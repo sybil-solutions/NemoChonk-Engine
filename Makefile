@@ -47,6 +47,8 @@ KERNEL_SRCS := \
 	src/kernels/quant_gemm.cu \
 	src/kernels/fitq_kernels.cu \
 	src/kernels/gdp_kernels.cu \
+	src/kernels/gdp_wy3.cu \
+	src/kernels/gdp_decode_fuse_bf16.cu \
 	src/kernels/sparse_mqa_kernels.cu \
 	src/kernels/moe_kernels.cu \
 	src/kernels/lm_head_mtp.cu \

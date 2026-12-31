@@ -1,5 +1,6 @@
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
+#include "nc_gdp_fuse_bf16.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_fitq2_knobs.h"
 #include "nc_weights.h"
@@ -6580,27 +6581,37 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.w_decay_beta, scratch_.gdp_dec_beta,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
-            launch_gdp_causal_conv1d_silu_lanes_dev(
-                scratch_.gdp_qkv_gate, qkvg_dim_loc, blk.gdp.conv_weight,
-                scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
-                scratch_.gdp_qkv_conv, conv_dim_loc, main_stream_);
-            launch_gdp_householder3_recurrent_lanes_dev(
-                scratch_.gdp_qkv_conv, scratch_.gdp_dec_beta, blk.gdp.A_log, blk.gdp.dt_bias,
-                scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
-                scratch_.gdp_attn_out, main_stream_, gdp_h_loc);
-            if (blk.gdp.wo.mode == WeightQuantMode::FITQ2 && cfg.gdp_v_head_dim == 64 &&
-                (gdp_h_loc * cfg.gdp_v_head_dim) == blk.gdp.wo.K) {
-                launch_fitq_gdp_gated_rmsnorm_linear(
-                    scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + conv_dim_loc, qkvg_dim_loc,
-                    blk.gdp.o_norm, gdp_h_loc, cfg.gdp_v_head_dim, cfg.norm_eps,
-                    blk.gdp.wo, scratch_.mixer_out, total_rows, main_stream_);
-            } else {
-                launch_gdp_gated_rmsnorm(
-                    scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + conv_dim_loc, qkvg_dim_loc,
-                    blk.gdp.o_norm, scratch_.gdp_norm_out, total_rows, gdp_h_loc, cfg.gdp_v_head_dim,
-                    cfg.norm_eps, main_stream_);
+            if (blk.gdp.wo.mode != WeightQuantMode::FITQ2 && cfg.gdp_v_head_dim == 64 &&
+                launch_gdp_decode_fuse_bf16(
+                    scratch_.gdp_qkv_gate, qkvg_dim_loc, blk.gdp.conv_weight, scratch_.gdp_dec_beta,
+                    blk.gdp.A_log, blk.gdp.dt_bias, blk.gdp.o_norm, cfg.norm_eps,
+                    scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx, gdp_h_loc, conv_dim_loc,
+                    scratch_.gdp_attn_out, scratch_.gdp_norm_out, main_stream_)) {
                 launch_linear(lt_handle_, scratch_.gdp_norm_out, blk.gdp.wo, scratch_.mixer_out,
                               scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            } else {
+                launch_gdp_causal_conv1d_silu_lanes_dev(
+                    scratch_.gdp_qkv_gate, qkvg_dim_loc, blk.gdp.conv_weight,
+                    scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
+                    scratch_.gdp_qkv_conv, conv_dim_loc, main_stream_);
+                launch_gdp_householder3_recurrent_lanes_dev(
+                    scratch_.gdp_qkv_conv, scratch_.gdp_dec_beta, blk.gdp.A_log, blk.gdp.dt_bias,
+                    scratch_.d_gdp_lane_batch, num_lanes, blk.spec.gdp_idx,
+                    scratch_.gdp_attn_out, main_stream_, gdp_h_loc);
+                if (blk.gdp.wo.mode == WeightQuantMode::FITQ2 && cfg.gdp_v_head_dim == 64 &&
+                    (gdp_h_loc * cfg.gdp_v_head_dim) == blk.gdp.wo.K) {
+                    launch_fitq_gdp_gated_rmsnorm_linear(
+                        scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + conv_dim_loc, qkvg_dim_loc,
+                        blk.gdp.o_norm, gdp_h_loc, cfg.gdp_v_head_dim, cfg.norm_eps,
+                        blk.gdp.wo, scratch_.mixer_out, total_rows, main_stream_);
+                } else {
+                    launch_gdp_gated_rmsnorm(
+                        scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + conv_dim_loc, qkvg_dim_loc,
+                        blk.gdp.o_norm, scratch_.gdp_norm_out, total_rows, gdp_h_loc, cfg.gdp_v_head_dim,
+                        cfg.norm_eps, main_stream_);
+                    launch_linear(lt_handle_, scratch_.gdp_norm_out, blk.gdp.wo, scratch_.mixer_out,
+                                  scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+                }
             }
         } else {
             const auto& smqa = blk.smqa;

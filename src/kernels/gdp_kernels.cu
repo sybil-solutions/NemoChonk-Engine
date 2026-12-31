@@ -1,4 +1,6 @@
 #include "nc_kernels.cuh"
+#include "af_gdp_wy3.cuh"
+#include "af_knobs.h"
 #include "nc_fitq2_knobs.h"
 
 #include <cmath>
@@ -3617,6 +3619,12 @@ void launch_gdp_fused_conv_wy(
 {
     if (T <= 0) return;
     g_wy_v4.ensure();
+    if (af(AF_GDP_WY3) != 0 && af_gdp_wy3(qkv_in, in_row_stride, conv_w, conv_state, decay_beta, A_log, dt_bias, ssm_state, out, T, stream,
+                                          n_heads, decay_lower_bound, g_wy_v4.slab, g_wy_v4.slab_bytes)) {
+        const int dims = n_heads * (128 + 3 * 128 + 3 * 64);
+        gdp_update_conv_state_epilogue_kernel_cutlass<<<(dims + 255) / 256, 256, 0, stream>>>(qkv_in, in_row_stride, conv_state, T, dims);
+        return;
+    }
 
     static const int env_macro_chunks = []() {
         const char* e = std::getenv("NC_GDP_WY_MACRO");
