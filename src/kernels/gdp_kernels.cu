@@ -1697,6 +1697,7 @@ __global__ void gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass(
                 res.y = *reinterpret_cast<uint32_t*>(&p23);
                 return res;
             }
+            if (t_abs >= t_start + b_act) return make_uint2(0u, 0u);
             return *reinterpret_cast<const uint2*>(qkv_in + static_cast<int64_t>(t_abs) * rs + ch4);
         };
 
@@ -1788,6 +1789,7 @@ __global__ void gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass(
                     conv_state[static_cast<int64_t>(ch2 + 1) * 3 + hi]);
                 return *reinterpret_cast<uint32_t*>(&p01);
             }
+            if (t_abs >= t_start + b_act) return 0u;
             return *reinterpret_cast<const uint32_t*>(qkv_in + static_cast<int64_t>(t_abs) * rs + ch2);
         };
         vh0 = load_v2(t_start + v_tau_beg - 3);
@@ -2142,9 +2144,19 @@ __global__ void gdp_update_conv_state_epilogue_kernel_cutlass(
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
     __nv_bfloat16* st = conv_state + static_cast<int64_t>(c) * 3;
-    st[0] = qkv_in[static_cast<int64_t>(T - 3) * in_row_stride + c];
-    st[1] = qkv_in[static_cast<int64_t>(T - 2) * in_row_stride + c];
-    st[2] = qkv_in[static_cast<int64_t>(T - 1) * in_row_stride + c];
+    if (T >= 3) {
+        st[0] = qkv_in[static_cast<int64_t>(T - 3) * in_row_stride + c];
+        st[1] = qkv_in[static_cast<int64_t>(T - 2) * in_row_stride + c];
+        st[2] = qkv_in[static_cast<int64_t>(T - 1) * in_row_stride + c];
+    } else if (T == 2) {
+        st[0] = st[2];
+        st[1] = qkv_in[c];
+        st[2] = qkv_in[static_cast<int64_t>(in_row_stride) + c];
+    } else if (T == 1) {
+        st[0] = st[1];
+        st[1] = st[2];
+        st[2] = qkv_in[c];
+    }
 }
 
 __global__ void gdp_wy_scan_chunk16_kernel_cutlass(
