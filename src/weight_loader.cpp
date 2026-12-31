@@ -912,7 +912,7 @@ bool load_linear_pieces(
             const char* e = std::getenv("NC_ENABLE_R4_SIDECARS");
             return e ? (std::atoi(e) != 0) : true;
         }();
-        if (env_r4_sidecars && K == 3072 && (N % 32) == 0 && N >= 3072) {
+        if (env_r4_sidecars && K == 3072 && (N % 32) == 0 && N >= 2048) {
             out.mx8_sb_tiles = alloc_gpu(w, mx8_sb3072_tiles_bytes(N));
             out.mx8_sb_meta  = static_cast<uint8_t*>(alloc_gpu(w, mx8_sb3072_meta_bytes(N)));
             launch_build_mx8_sb3072(out, out.mx8_sb_tiles, out.mx8_sb_meta, stream);
@@ -1595,21 +1595,27 @@ bool load_moe_layer(
         const char* e = std::getenv("NC_ENABLE_R5_SIDECARS");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    if (env_r5_sidecars && tp == 1 && D == 3072 && L == 768 && E == 512 &&
+    if (env_r5_sidecars && (tp == 1 || tp == 2) && D == 3072 && L == 768 && E == 512 &&
         rt.latent_quant == WeightQuantMode::BF16) {
-        moe.gate_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(E, D));
-        moe.gate_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(E)));
-        launch_build_bf16_p12(moe.gate_weight, moe.gate_p12_tiles, moe.gate_p12_meta, E, D, stream);
+        const int E_p12 = E / tp;
+        const int L_p12 = L / tp;
+        const int D_p12 = D / tp;
+        const __nv_bfloat16* gate_src = moe.gate_weight + static_cast<size_t>(rank) * static_cast<size_t>(E_p12) * D;
+        const __nv_bfloat16* down_src = static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data) +
+                                        static_cast<size_t>(rank) * static_cast<size_t>(L_p12) * D;
+        const __nv_bfloat16* up_src   = static_cast<const __nv_bfloat16*>(moe.routed_up_proj.data) +
+                                        static_cast<size_t>(rank) * static_cast<size_t>(D_p12) * L;
+        moe.gate_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(E_p12, D));
+        moe.gate_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(E_p12)));
+        launch_build_bf16_p12(gate_src, moe.gate_p12_tiles, moe.gate_p12_meta, E_p12, D, stream);
 
-        moe.routed_down_proj.bf16_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(L, D));
-        moe.routed_down_proj.bf16_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(L)));
-        launch_build_bf16_p12(static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data),
-                              moe.routed_down_proj.bf16_p12_tiles, moe.routed_down_proj.bf16_p12_meta, L, D, stream);
+        moe.routed_down_proj.bf16_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(L_p12, D));
+        moe.routed_down_proj.bf16_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(L_p12)));
+        launch_build_bf16_p12(down_src, moe.routed_down_proj.bf16_p12_tiles, moe.routed_down_proj.bf16_p12_meta, L_p12, D, stream);
 
-        moe.routed_up_proj.bf16_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(D, L));
-        moe.routed_up_proj.bf16_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(D)));
-        launch_build_bf16_p12(static_cast<const __nv_bfloat16*>(moe.routed_up_proj.data),
-                              moe.routed_up_proj.bf16_p12_tiles, moe.routed_up_proj.bf16_p12_meta, D, L, stream);
+        moe.routed_up_proj.bf16_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(D_p12, L));
+        moe.routed_up_proj.bf16_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(D_p12)));
+        launch_build_bf16_p12(up_src, moe.routed_up_proj.bf16_p12_tiles, moe.routed_up_proj.bf16_p12_meta, D_p12, L, stream);
         NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     return true;

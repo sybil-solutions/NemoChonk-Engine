@@ -2430,7 +2430,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
     const int L = weights_.cfg.moe_latent_dim;
     const int E = weights_.cfg.moe_num_experts;
     const bool ran_dual_p12 =
-        (T <= 32) && (D == 3072) && (L == 768) && (E == 512) &&
+        !tp_.active() && (T <= 32) && (D == 3072) && (L == 768) && (E == 512) &&
         (moe.routed_down_proj.mode == WeightQuantMode::BF16) &&
         launch_linear_bf16_p12_dual(
             shortcut_normed,
@@ -2440,7 +2440,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
             T, D, stream);
     if (!ran_dual_p12) {
         const bool ran_gate_p12 =
-            (T <= 32) && (D == 3072) && (E == 512) &&
+            !tp_.active() && (T <= 32) && (D == 3072) && (E == 512) &&
             launch_linear_bf16_p12_f32_out(
                 shortcut_normed, moe.gate_p12_tiles, moe.gate_p12_meta, moe.gate_weight,
                 scratch_.moe_router_logits, T, E, D, stream);
@@ -2453,7 +2453,9 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
             gate_w.mode  = WeightQuantMode::BF16;
             launch_linear_f32_out(shortcut_normed, gate_w, scratch_.moe_router_logits, T, stream);
         }
-        launch_linear(lt_handle_, shortcut_normed, moe.routed_down_proj, scratch_.moe_latent_in,
+        LinearWeight down_full = moe.routed_down_proj;
+        if (tp_.active()) { down_full.bf16_p12_tiles = nullptr; down_full.bf16_p12_meta = nullptr; }
+        launch_linear(lt_handle_, shortcut_normed, down_full, scratch_.moe_latent_in,
                       scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
     }
 
@@ -2525,7 +2527,18 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
     } else {
         const __nv_bfloat16* down_ptr = static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data) +
                                         static_cast<size_t>(rank) * static_cast<size_t>(L_local) * D;
-        if (env_v5_fuse_moe_pre && (D == 5632 || D == 3072) && T >= 1 && T <= 8 &&
+        const bool ran_sh_dual_p12 =
+            (world == 2) && (T >= 1 && T <= 32) && (D == 3072) &&
+            (moe.routed_down_proj.mode == WeightQuantMode::BF16) &&
+            launch_linear_bf16_p12_dual(
+                shortcut_normed,
+                moe.gate_p12_tiles, moe.gate_p12_meta, gate_ptr, scratch_.moe_router_logits, E_local,
+                moe.routed_down_proj.bf16_p12_tiles, moe.routed_down_proj.bf16_p12_meta,
+                down_ptr, scratch_.moe_latent_in, L_local,
+                T, D, stream);
+        if (ran_sh_dual_p12) {
+            // Done via 12-bit SoA TC fused gate+down on this rank's shard!
+        } else if (env_v5_fuse_moe_pre && (D == 5632 || D == 3072) && T >= 1 && T <= 8 &&
             moe.routed_down_proj.mode == WeightQuantMode::BF16) {
             // Round 5 Decode Roofline: Single 512-CTA fused dual K-cooperative GEMV (eliminates 36 launches & wave tails!)
             launch_linear_bf16_dual_kcoop(
@@ -2607,7 +2620,9 @@ void NemoChonkEngine::run_routed_moe_post_ar(
     }
     launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
                    T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
-    launch_linear(lt_handle_, scratch_.moe_latent_n, moe.routed_up_proj, out,
+    LinearWeight up_full = moe.routed_up_proj;
+    if (tp_.active()) { up_full.bf16_p12_tiles = nullptr; up_full.bf16_p12_meta = nullptr; }
+    launch_linear(lt_handle_, scratch_.moe_latent_n, up_full, out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
 }
 
@@ -2633,6 +2648,7 @@ void NemoChonkEngine::run_routed_moe_post_ar_sharded(
         up_w.N    = D_local;
         up_w.data = static_cast<__nv_bfloat16*>(moe.routed_up_proj.data) +
                     static_cast<size_t>(rank) * static_cast<size_t>(D_local) * L;
+        if (world != 2) { up_w.bf16_p12_tiles = nullptr; up_w.bf16_p12_meta = nullptr; }
         launch_linear(lt_handle_, scratch_.moe_latent_n, up_w, out_local,
                       scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
     }

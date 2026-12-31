@@ -1268,7 +1268,7 @@ __device__ __forceinline__ void dot_w4_nano768_pair(
 
 // Round 6: Nano-768 2-neurons-per-warp W1 (64 regs, 0 spills, 6,208 B SMEM -> 4 CTAs/SM, 0 extra VRAM!).
 // Halves s_x loads, loop/barrier overhead, and grid.x vs 1-neuron/warp while preserving 0 bit_diffs!
-template <int NPW = 2, int MIN_BLK = 4, bool PAIR_ROW = true, bool PREF_L2 = true>
+template <int NPW = 2, int MIN_BLK = 4, bool PAIR_ROW = true, bool PREF_L2 = true, int H = 4096>
 __global__ void __launch_bounds__(256, MIN_BLK) moe_w1_n768_2np_k(
     const __nv_bfloat16* __restrict__ x_latent,
     const int32_t* __restrict__ d_num_uniq,
@@ -1282,7 +1282,7 @@ __global__ void __launch_bounds__(256, MIN_BLK) moe_w1_n768_2np_k(
     uint8_t* __restrict__ act_mask_u8,
     const uint64_t* __restrict__ w1_sc2_u64)
 {
-    constexpr int L = 768, NBK = 24, VPR = 96, H = 4096, MC = 4, NPC = 8 * NPW;
+    constexpr int L = 768, NBK = 24, VPR = 96, MC = 4, NPC = 8 * NPW;
     int nu = *d_num_uniq, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int n_base = blockIdx.x * NPC + warp * NPW;
 
@@ -8109,7 +8109,7 @@ void launch_moe_mxfp4_latent(
             return e ? (std::atoi(e) != 0) : true; // LPT-ordered 4/8-token execution tiles (eliminates W1<16> cliff!)
         }();
         const bool is_flash_1536_1792 = (experts.latent_dim == 1536 && experts.hidden_dim == 1792);
-        const bool is_nano_768_4096   = (experts.latent_dim == 768  && experts.hidden_dim == 4096);
+        const bool is_nano_768_4096   = (experts.latent_dim == 768  && (experts.hidden_dim == 4096 || experts.hidden_dim == 2048));
         const bool want_nano_t4 = use_kmajor && is_nano_768_4096 && use_w2_lean128();
         const bool want_v7_t4 = is_flash_1536_1792 && (env_v7_w2_direct != 0) && (T > 4);
         const bool want_t4    = want_v7_t4 || want_nano_t4;
@@ -8169,6 +8169,48 @@ void launch_moe_mxfp4_latent(
                     x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                     gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                     experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask);
+            }
+        } else if (experts.latent_dim == 768 && experts.hidden_dim == 2048 && use_w1_nano_fast()) {
+            const bool sc2_on = use_w1_sc2() && (experts.w1_sc2_u64 != nullptr);
+            const int  gy_cfg = get_w1_grid_y();
+            const bool bounded_on = (gy_cfg > 0) && (gy_cfg < total_slots);
+            const int  gy = bounded_on ? gy_cfg : total_slots;
+            dim3 grid_w1(2048 >> 3, gy);
+            if (act_mask_u8 != nullptr) {
+                const int pp_mode = get_w1_pair_pref();
+                if (sc2_on && pp_mode == 1 && get_w1_npw() == 2) {
+                    if (bounded_on) {
+                        moe_w1_n768_2np_k<2, 4, true, true, 2048><<<dim3(2048 >> 4, gy), 256, 0, stream>>>(
+                            x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                            gtok, experts.w1_data, inter_scratch,
+                            clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
+                    } else {
+                        moe_w1_n768_2np_k<2, 4, true, false, 2048><<<dim3(2048 >> 4, total_slots), 256, 0, stream>>>(
+                            x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                            gtok, experts.w1_data, inter_scratch,
+                            clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
+                    }
+                } else if (sc2_on && bounded_on) {
+                    moe_w1_n768_k<4, false, true, 2048, true, true, true, true><<<grid_w1, 256, 0, stream>>>(
+                        x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        gtok, experts.w1_data, experts.w1_scale, inter_scratch,
+                        clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
+                } else if (sc2_on) {
+                    moe_w1_n768_k<4, false, true, 2048, true, false><<<grid_w1, 256, 0, stream>>>(
+                        x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        gtok, experts.w1_data, experts.w1_scale, inter_scratch,
+                        clamp_scale, 1.0f / clamp_scale, act_mask_u8, experts.w1_sc2_u64);
+                } else {
+                    moe_w1_n768_k<4, false, true, 2048, false, false><<<grid_w1, 256, 0, stream>>>(
+                        x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        gtok, experts.w1_data, experts.w1_scale, inter_scratch,
+                        clamp_scale, 1.0f / clamp_scale, act_mask_u8, nullptr);
+                }
+            } else {
+                moe_w1_n768_k<4, false, false, 2048, false, false><<<dim3(2048 >> 3, total_slots), 256, 0, stream>>>(
+                    x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                    gtok, experts.w1_data, experts.w1_scale, inter_scratch,
+                    clamp_scale, 1.0f / clamp_scale, nullptr, nullptr);
             }
         } else if (experts.latent_dim == 768 && experts.hidden_dim == 4096 && use_w1_nano_fast()) {
             const bool sc2_on = use_w1_sc2() && (experts.w1_sc2_u64 != nullptr);
@@ -8773,7 +8815,7 @@ void launch_moe_mxfp4_latent(
         const int num_stripes = experts.latent_dim >> 8; // 3 on Nano (768), 6 on Flash (1536)
         const int split_k = 8; // 10 experts * 3 stripes * 8 = 240 CTAs -> saturates GB10 & RTX!
         dim3 grid_w2(num_stripes * split_k, total_slots);
-        if (experts.latent_dim == 768 && experts.hidden_dim == 4096 && use_w2_lean128() && split_k == 8) {
+        if (experts.latent_dim == 768 && (experts.hidden_dim == 4096 || experts.hidden_dim == 2048) && use_w2_lean128() && split_k == 8) {
             const bool sc4_on = use_w2_sc4() && (experts.w2_sc4_pk != nullptr) && (experts.w2_sc4_meta != nullptr);
             const bool sx_on  = use_w2_sx();
             if (sc4_on && sx_on) {
