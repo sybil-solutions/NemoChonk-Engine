@@ -6906,7 +6906,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
     launch_mtp_concat_norms(scratch_.mtp_embed, scratch_.mtp_hidden, mtp.norm_e, mtp.norm_h,
                             scratch_.mtp_concat, B_d, cfg.dim, cfg.norm_eps, main_stream_);
     const bool has_shortcut = (mtp.moe.shortcut_norm != nullptr);
-    const bool shard_mtp_lin = enable_sharded_mtp_linear_ && !has_shortcut &&
+    const bool shard_mtp_lin = enable_sharded_mtp_linear_ &&
         (mtp.mtp_linear.N == cfg.dim) && ((cfg.dim % (tp * 8)) == 0);
     if (shard_mtp_lin) {
         const int d_local = cfg.dim / tp;
@@ -12032,7 +12032,8 @@ void allocate_multi_stream_depths_v3(
     bool cache_only_mtp,
     std::vector<int>& out_k,
     bool is_flash_tp = false,
-    bool is_fitq2_tp4 = false)
+    bool is_fitq2_tp4 = false,
+    bool is_nano_tp2 = false)
 {
     const int B = static_cast<int>(in.size());
     out_k.assign(B, 0);
@@ -12130,20 +12131,32 @@ void allocate_multi_stream_depths_v3(
         }
         dsa_ctx_ms = long_ctx_k * (is_spark ? 0.008 : 0.001); // ~1584 B/tok across 12 SMQA layers / GB10 vs PRO6000 BW
     }
-    const double c_dense   = dsa_ctx_ms + (use_fitq2_b58_cal
-        ? (21.5 + 0.25 * static_cast<double>(B))
-        : (is_flash_tp
-            ? ((B >= 5) ? (29.5 + 0.25 * static_cast<double>(B)) : 24.0)
-            : (is_spark ? ((B >= 5) ? (nt.c_dense_hi + nt.c_dense_b * static_cast<double>(B)) : nt.c_dense_lo) : 4.8)));
-    const double c_exp     = use_fitq2_b58_cal ? 0.265 : (is_flash_tp ? 0.28 : (is_spark ? ((B >= 5) ? nt.c_exp_hi : nt.c_exp_lo) : 0.085));
+    const double c_dense   = dsa_ctx_ms + (is_nano_tp2
+        ? ((B >= 5) ? (11.5 + 0.25 * static_cast<double>(B)) : 11.2)
+        : (use_fitq2_b58_cal
+            ? (21.5 + 0.25 * static_cast<double>(B))
+            : (is_flash_tp
+                ? ((B >= 5) ? (29.5 + 0.25 * static_cast<double>(B)) : 24.0)
+                : (is_spark ? ((B >= 5) ? (nt.c_dense_hi + nt.c_dense_b * static_cast<double>(B)) : nt.c_dense_lo) : 4.8))));
+    const double c_exp     = is_nano_tp2
+        ? ((B >= 5) ? 0.092 : 0.105)
+        : (use_fitq2_b58_cal ? 0.265 : (is_flash_tp ? 0.28 : (is_spark ? ((B >= 5) ? nt.c_exp_hi : nt.c_exp_lo) : 0.085)));
     const double c_verify  = is_spark ? 0.015 : 0.008;
-    const double c_catchup = is_flash_tp
-        ? (cache_only_mtp ? 0.14 : 0.60)
+    const double c_catchup = (is_flash_tp || is_nano_tp2)
+        ? (cache_only_mtp ? 0.12 : 0.45)
         : (is_spark ? (cache_only_mtp ? 0.11 : 0.55) : (cache_only_mtp ? 0.05 : 0.22));
 
     auto draft_depth_ms = [&](int B_d) -> double {
         if (B_d <= 0) return 0.0;
         bool pca_d = can_use_pca && (B_d <= pca_max_b || !has_mxfp4_draft);
+        if (is_nano_tp2) {
+            // Nano TP=2: sharded mtp_linear + 2-rank graphed MTP + sharded PCA-256 (1024/rank)
+            double mtp_ms  = 0.26 + 0.035 * static_cast<double>(B_d);
+            double head_ms = pca_d
+                ? (0.12 + 0.025 * static_cast<double>(B_d))
+                : (0.75 + 0.05 * static_cast<double>(B_d));
+            return mtp_ms + head_ms;
+        }
         if (is_flash_tp) {
             // Flash TP=4: sharded mtp_linear + 4-rank graphed MTP (~0.36 ms) + sharded PCA-256 (~0.14 ms) or MXFP4 (~0.78 ms)!
             double mtp_ms  = 0.36 + 0.04 * static_cast<double>(B_d);
@@ -12251,9 +12264,11 @@ void allocate_multi_stream_depths_v3(
         double r_eff = rb * static_cast<double>(B) + re * static_cast<double>(R - B);
         double e_uniq = 512.0 * (1.0 - std::pow(502.0 / 512.0, r_eff));
         // Account for M_TILES=2 (+1.2 ms measured W1B dense step at R > 16) + Flash R5 GB10 hardware cliffs!
-        double extra_dense_r32 = use_fitq2_b58_cal
-            ? (((R > 16) ? 4.5 : 0.0) + ((R > 24) ? 2.5 : 0.0))
-            : ((is_spark && R > 16) ? nt.extra_r16 : 0.0);
+        double extra_dense_r32 = is_nano_tp2
+            ? 0.0
+            : (use_fitq2_b58_cal
+                ? (((R > 16) ? 4.5 : 0.0) + ((R > 24) ? 2.5 : 0.0))
+                : ((is_spark && R > 16) ? nt.extra_r16 : 0.0));
         if (use_v5_shape) {
             // Exact GB10 Flash kernel cliffs:
             //   - B=1 R=4->5: MAX_M 4->8 + MXFP4 M_CAP 4->8 (+2.40 ms on top of e_uniq + 4th MTP = ~5.2 ms total)
@@ -14936,10 +14951,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         // FITQ2 TP=2/TP=4 calibrated unbiased proposal temperature (exact target distribution):
         // T>=0.85 uses 0.97 (avoids over-sharpening T=1.0 Prose/Code/C=4), T<0.85 uses 0.90 (optimal T=0.7 Code).
         const bool is_fitq2_tp4_dec_p = (tp_.world() == 4) && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
+        const bool is_nano_tp2_dec_p  = (tp_.world() == 2) && weights_.cfg.is_nano();
         auto compute_draft_temp = [&](float target_temp, int d) -> float {
             float sc = env_draft_temp_d[std::min(DRAFT_PROP_STRIDE - 1, d)];
             if ((is_fitq2_tp2_dec || is_fitq2_tp4_dec_p) && !env_draft_temp_has_override) {
                 sc = (target_temp >= 0.85f) ? 0.97f : 0.90f;
+
             } else if (!is_flash_tp_srv && !env_draft_temp_has_override) {
                 sc = nt.draft_temp_scale;
             }
@@ -15056,7 +15073,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,
                 env_pca_max_b, weights_.pca_draft_head.rank, env_pca_k, env_mtp_cache_only, used_k,
                 weights_.cfg.is_flash() && tp_.active(),
-                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4);
+                weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() == 4,
+                weights_.cfg.is_nano() && tp_.world() == 2);
         } else if (env_alloc_v2) {
             allocate_multi_stream_depths_v2(
                 depth_in, max_mtp_k, device_.is_spark, can_use_pca, has_mxfp4_draft,
@@ -15379,6 +15397,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const auto& params0 = sess0.req.params;
             const bool is_fitq2_tp2_v6 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2);
             const bool is_fitq2_tp4_v6 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
+            const bool is_nano_tp2_v6  = weights_.cfg.is_nano() && (tp_.world() == 2);
             const int k_cap_v6 = fitq2_v6_k5_on ? 5 : 4;
             static const int env_cond_fixed_k = []() {
                 const char* e = std::getenv("NC_V6_COND_FIXED_K");
@@ -15394,23 +15413,23 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }();
             static const float env_cond_rho = [&]() {
                 const char* e = std::getenv("NC_V6_COND_RHO");
-                return e ? static_cast<float>(std::atof(e)) : (is_fitq2_tp2_v6 ? 0.045f : (is_fitq2_tp4_v6 ? 0.060f : 0.065f));
+                return e ? static_cast<float>(std::atof(e)) : (is_nano_tp2_v6 ? 0.100f : (is_fitq2_tp2_v6 ? 0.045f : (is_fitq2_tp4_v6 ? 0.060f : 0.065f)));
             }();
             static const float env_cond_c2 = [&]() {
                 const char* e = std::getenv("NC_V6_COND_C2");
-                return e ? static_cast<float>(std::atof(e)) : (is_fitq2_tp2_v6 ? 4.55f : (is_fitq2_tp4_v6 ? 2.50f : 2.65f));
+                return e ? static_cast<float>(std::atof(e)) : (is_nano_tp2_v6 ? 1.35f : (is_fitq2_tp2_v6 ? 4.55f : (is_fitq2_tp4_v6 ? 2.50f : 2.65f)));
             }();
             static const float env_cond_c3 = [&]() {
                 const char* e = std::getenv("NC_V6_COND_C3");
-                return e ? static_cast<float>(std::atof(e)) : (is_fitq2_tp2_v6 ? 4.30f : (is_fitq2_tp4_v6 ? 2.30f : 2.25f));
+                return e ? static_cast<float>(std::atof(e)) : (is_nano_tp2_v6 ? 1.25f : (is_fitq2_tp2_v6 ? 4.30f : (is_fitq2_tp4_v6 ? 2.30f : 2.25f)));
             }();
             static const float env_cond_c4 = [&]() {
                 const char* e = std::getenv("NC_V6_COND_C4");
-                return e ? static_cast<float>(std::atof(e)) : (is_fitq2_tp2_v6 ? 4.30f : (is_fitq2_tp4_v6 ? 2.20f : 5.40f));
+                return e ? static_cast<float>(std::atof(e)) : (is_nano_tp2_v6 ? 1.40f : (is_fitq2_tp2_v6 ? 4.30f : (is_fitq2_tp4_v6 ? 2.20f : 5.40f)));
             }();
             static const float env_cond_q4 = [&]() {
                 const char* e = std::getenv("NC_V6_COND_Q4");
-                return e ? static_cast<float>(std::atof(e)) : (is_fitq2_tp2_v6 ? 0.60f : (is_fitq2_tp4_v6 ? 0.68f : 0.92f));
+                return e ? static_cast<float>(std::atof(e)) : (is_nano_tp2_v6 ? 0.65f : (is_fitq2_tp2_v6 ? 0.60f : (is_fitq2_tp4_v6 ? 0.68f : 0.92f)));
             }();
             static const float env_cond_c5 = [&]() {
                 const char* e = std::getenv("NC_V6_COND_C5");
@@ -15607,27 +15626,33 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 // Empirically calibrated aggregate opportunity costs & shared-MTP marginal lane costs
                 float base_rho = 0.0f;
                 if (B <= 4) {
-                    base_rho = is_fitq2_tp2_dec
-                        ? ((B == 2) ? 0.085f : ((B == 3) ? 0.088f : 0.095f))
-                        : ((B == 2) ? 0.098f : ((B == 3) ? 0.128f : 0.155f));
+                    base_rho = is_nano_tp2_dec_p
+                        ? ((B == 2) ? 0.165f : ((B == 3) ? 0.210f : 0.255f))
+                        : (is_fitq2_tp2_dec
+                            ? ((B == 2) ? 0.085f : ((B == 3) ? 0.088f : 0.095f))
+                            : ((B == 2) ? 0.098f : ((B == 3) ? 0.128f : 0.155f)));
                 } else {
-                    // Round 18 D4 (FITQ2 TP=4 B=5..8): calibrated on live R=16 (50.93 ms, 13.67 tok -> 0.268 tok/ms)
-                    // and R=22.63 (63.38 ms, +4.0 ms R=16->17 NM=2->3 cliff + 1.30 ms/row MoE/LM-head)
-                    static constexpr float kB58Rho[4] = {0.185f, 0.215f, 0.242f, 0.268f};
+                    static constexpr float kB58RhoFlash[4] = {0.185f, 0.215f, 0.242f, 0.268f};
+                    static constexpr float kB58RhoNano[4]  = {0.285f, 0.315f, 0.345f, 0.375f};
+                    const float* kB58Rho = is_nano_tp2_dec_p ? kB58RhoNano : kB58RhoFlash;
                     base_rho = (env_b8_rho > 0.0f) ? env_b8_rho : kB58Rho[std::min(3, B - 5)];
                 }
                 mcfg.rho             = base_rho * env_multi_rho_scale;
-                mcfg.cost_k2_ms      = (B <= 4)
-                    ? (is_fitq2_tp2_dec
-                        ? ((B == 2) ? 2.50f : ((B == 3) ? 2.60f : 2.30f))
-                        : ((B == 2) ? 1.75f : ((B == 3) ? 1.55f : 1.40f)))
-                    : env_b8_c2;
-                mcfg.cost_k3_ms      = (B <= 4)
-                    ? (is_fitq2_tp2_dec
-                        ? ((B == 2) ? 2.25f : ((B == 3) ? 2.40f : 2.10f))
-                        : ((B == 2) ? 1.65f : ((B == 3) ? 1.50f : 1.35f)))
-                    : (env_b8_c2 + 0.05f);
-                mcfg.cost_k4_ms      = (B == 2) ? 3.20f : 3.00f;
+                mcfg.cost_k2_ms      = is_nano_tp2_dec_p
+                    ? ((B <= 4) ? ((B == 2) ? 0.95f : ((B == 3) ? 0.90f : 0.85f)) : 0.85f)
+                    : ((B <= 4)
+                        ? (is_fitq2_tp2_dec
+                            ? ((B == 2) ? 2.50f : ((B == 3) ? 2.60f : 2.30f))
+                            : ((B == 2) ? 1.75f : ((B == 3) ? 1.55f : 1.40f)))
+                        : env_b8_c2);
+                mcfg.cost_k3_ms      = is_nano_tp2_dec_p
+                    ? ((B <= 4) ? ((B == 2) ? 0.90f : ((B == 3) ? 0.85f : 0.80f)) : 0.90f)
+                    : ((B <= 4)
+                        ? (is_fitq2_tp2_dec
+                            ? ((B == 2) ? 2.25f : ((B == 3) ? 2.40f : 2.10f))
+                            : ((B == 2) ? 1.65f : ((B == 3) ? 1.50f : 1.35f)))
+                        : (env_b8_c2 + 0.05f));
+                mcfg.cost_k4_ms      = is_nano_tp2_dec_p ? 1.40f : ((B == 2) ? 3.20f : 3.00f);
                 mcfg.q_k4_thresh     = 0.60f;
                 mcfg.cliff_16_ms     = (B >= 5 && is_fitq2_tp4_dec) ? env_b8_cliff : 0.0f;
 

@@ -4652,7 +4652,13 @@ void launch_pca_draft_dist_local(
     }
 
     // 0-ULP exact deterministic local min_p pre-filter works identically for MXFP8, BF16, and FITQ2!
-    const bool use_local_minp_pf = (lm_head_local.mode == WeightQuantMode::FITQ2);
+    static const int env_pca_local_minp = []() {
+        const char* e = std::getenv("NC_PCA_LOCAL_MINP");
+        return e ? std::atoi(e) : -1;
+    }();
+    const bool use_local_minp_pf = (env_pca_local_minp >= 0)
+        ? (env_pca_local_minp != 0)
+        : (lm_head_local.mode == WeightQuantMode::FITQ2);
     const int pack_stride = (K_local > 0) ? K_local : eff_K;
     pca_dist_pack_pairs_kernel_cutlass<<<B_d, 256, 0, stream>>>(
         d_pca_short_ids, d_pca_short_logits, eff_K, pack_stride, pca.vocab_row0,

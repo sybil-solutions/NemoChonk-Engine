@@ -41,4 +41,5 @@ esac
 export NANO_TP2=1
 export TP="${TP:-2}"
 export NC_USE_SYSTEMD="${NC_USE_SYSTEMD:-0}"
+export NC_PCA_LOCAL_MINP="${NC_PCA_LOCAL_MINP:-1}"
 exec "${ROOT}/start-flash-tp4.sh" "$@"
